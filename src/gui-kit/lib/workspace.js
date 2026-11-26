@@ -87,9 +87,24 @@ function assertNotObserve(lease, action) {
   }
 }
 
-function requireAppName(value) {
-  if (typeof value !== 'string' || !value.trim()) bad('launch requires an app name')
+/** Optional launch selector string: absent/empty → '', non-string → BAD_ARGS. */
+function optionalSelector(value, field) {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') bad(`${field} must be a string`)
   return value.trim()
+}
+
+/** Last path component of a POSIX or Windows-style path. */
+function basenameOfPath(value) {
+  const text = String(value).trim().replace(/\\/g, '/')
+  return text.slice(text.lastIndexOf('/') + 1)
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
 }
 
 function normalizeArgs(value) {
@@ -499,33 +514,105 @@ export function takeRecordingOwner(leaseId) {
 /**
  * Launch an app hidden/minimized. Never requests foreground activation.
  *
+ * The driver's `launch_app` accepts exactly one selector:
+ * `{ name }`, `{ path }` or `{ aumid }`. Packaged apps (Windows 11 Notepad,
+ * Calculator) must use an AUMID — the driver may answer `background_unavailable`
+ * for a `name`/`path` that resolves to a packaged activation.
+ *
+ * `app` is the lease allow/deny subject and is independent of the selector, so
+ * a caller can pass `app:'notepad.exe'` together with a Notepad AUMID. When no
+ * explicit selector is given, `app` is forwarded as `name` (legacy behavior).
+ *
+ * Packaged activation is asynchronous: the driver may return a pid with
+ * `windows: []` before the window exists. This polls `list_windows({pid})` for
+ * up to `windowTimeoutMs` (default 3 s) and only then fails.
+ *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} options.lease Verified lease (pass directly; never clone).
- * @param {string} options.app App display name (forwarded as `name`).
+ * @param {string} [options.app] Lease policy subject (and legacy `name`).
+ * @param {string} [options.name] Launch-by-name selector.
+ * @param {string} [options.aumid] Packaged-app AUMID selector.
+ * @param {string} [options.bundleId] Alias of `aumid`.
+ * @param {string} [options.path] Executable path selector.
  * @param {string[]} [options.args] Extra command-line arguments.
  * @param {boolean} [options.minimize] Launch minimized to the taskbar.
+ * @param {() => number} [options.now] Clock override for the window poll.
+ * @param {(ms: number) => Promise<void>} [options.sleep] Sleep override.
+ * @param {number} [options.windowTimeoutMs] How long to wait for a window.
+ * @param {number} [options.pollIntervalMs] Poll interval.
  * @returns {Promise<{ ok: true, target: object }>}
- * @throws {GuiError} `CAPTURE_INVALID` when the launch succeeds but reports no
- *   usable window. The app may still be running; no ownership is recorded, so
- *   the caller can inspect `list_windows` rather than treating it as a vanished
- *   target.
+ * @throws {GuiError} `BAD_ARGS` without a selector or policy subject;
+ *   `CAPTURE_INVALID` when the launch succeeds but no window appears (the pid
+ *   is included in the message). The app may still be running; no ownership is
+ *   recorded, so the caller can inspect `list_windows`.
  */
-export async function launch({ driver, lease, app, args, minimize } = {}) {
+export async function launch({
+  driver,
+  lease,
+  app,
+  name,
+  aumid,
+  bundleId,
+  path,
+  args,
+  minimize,
+  now = Date.now,
+  sleep = defaultSleep,
+  windowTimeoutMs = 3000,
+  pollIntervalMs = 100,
+} = {}) {
   requireDriver(driver, 'launch')
   assertLease(lease)
   assertNotObserve(lease, 'launch')
 
-  const name = requireAppName(app)
-  if (!isAppAllowed(name, lease.apps)) {
-    throw new GuiError('APP_NOT_ALLOWED', `app not allowed: ${name}`)
+  const appText = optionalSelector(app, 'app')
+  const nameText = optionalSelector(name, 'name')
+  const aumidText = optionalSelector(aumid, 'aumid')
+  const bundleText = optionalSelector(bundleId, 'bundleId')
+  const pathText = optionalSelector(path, 'path')
+
+  if (aumidText && bundleText && aumidText !== bundleText) {
+    bad('aumid and bundleId must agree when both are given')
   }
+  const appId = aumidText || bundleText
+
+  const explicit = [
+    appId ? 'aumid' : '',
+    pathText ? 'path' : '',
+    nameText ? 'name' : '',
+  ].filter(Boolean)
+  if (explicit.length > 1) {
+    bad('launch accepts only one of aumid, path or name')
+  }
+
+  // The policy subject must be something the lease allow/deny can match. A
+  // bare AUMID has no app name, so require `app`/`name`/`path` alongside it.
+  const subject = appText
+    || nameText
+    || (pathText ? basenameOfPath(pathText) : '')
+  if (!subject) {
+    bad('launch requires app (or name/path) for the lease allow/deny check')
+  }
+  if (!isAppAllowed(subject, lease.apps)) {
+    throw new GuiError('APP_NOT_ALLOWED', `app not allowed: ${subject}`)
+  }
+
   const extraArguments = normalizeArgs(args)
   if (minimize !== undefined && typeof minimize !== 'boolean') {
     bad('minimize must be a boolean')
   }
 
-  const callArgs = { name }
+  let selectorKind = explicit[0]
+  let selectorValue = appId || pathText || nameText
+  if (!selectorKind) {
+    // Legacy: `app` doubles as the launch name.
+    selectorKind = 'name'
+    selectorValue = appText
+  }
+  if (!selectorValue) bad('launch requires aumid, path, name or app')
+
+  const callArgs = { [selectorKind]: selectorValue }
   if (extraArguments.length > 0) callArgs.additional_arguments = extraArguments
   if (minimize === true) callArgs.start_minimized = true
 
@@ -534,16 +621,35 @@ export async function launch({ driver, lease, app, args, minimize } = {}) {
   const launchedPid = positiveInt(payload.pid)
   let window = windowTargetOf(payload, launchedPid)
   if (!window && launchedPid) {
-    // The driver documents a rare transient where the launch settles before a
-    // window materializes; one filtered list_windows read is the supported fix.
-    const listed = await callTool(driver, 'list_windows', { pid: launchedPid }, 'INTERNAL')
-    window = windowFromList(listed, launchedPid)
+    // Packaged activation returns the pid before the window. Poll for a short,
+    // bounded period instead of returning an unusable target.
+    const timeout = Number.isFinite(windowTimeoutMs) && windowTimeoutMs >= 0
+      ? windowTimeoutMs
+      : 3000
+    const interval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0
+      ? pollIntervalMs
+      : 100
+    const startedAt = Number(now())
+    const deadline = Number.isFinite(startedAt) ? startedAt + timeout : Number.NaN
+    const maxPolls = Math.max(1, Math.ceil(timeout / interval) + 1)
+    for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+      const listed = await callTool(driver, 'list_windows', { pid: launchedPid }, 'INTERNAL')
+      window = windowFromList(listed, launchedPid)
+      if (window) break
+      const current = Number(now())
+      if (Number.isFinite(deadline) && Number.isFinite(current) && current >= deadline) break
+      if (attempt + 1 >= maxPolls) break
+      await sleep(interval)
+    }
   }
   if (!window) {
     // The app may have launched successfully; there is simply no window to own
     // or return. CAPTURE_INVALID says "unusable launch result" without implying
-    // the window disappeared.
-    throw new GuiError('CAPTURE_INVALID', 'launch succeeded but reported no window')
+    // the window disappeared; the pid makes the report actionable.
+    const message = launchedPid
+      ? `launch succeeded but no window appeared for pid ${launchedPid}`
+      : 'launch succeeded but reported no window'
+    throw new GuiError('CAPTURE_INVALID', message)
   }
 
   rememberOwned(lease, window)

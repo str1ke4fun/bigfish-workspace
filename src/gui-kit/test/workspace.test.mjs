@@ -21,6 +21,8 @@ import {
 } from '../lib/workspace.js'
 
 const ALLOWED = 'https://app.example.com/dashboard'
+const NOTEPAD_AUMID = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
+const NOTEPAD_PATH = 'C:\\Windows\\System32\\notepad.exe'
 
 const CODE = {
   window_id: 55,
@@ -90,17 +92,24 @@ function fakeDriver({
   launchWindows = [CODE],
   launchPid = 42,
   launchResult = null,
+  listSequence = null,
   setFrame = null,
   prepare = PREPARE,
   state = BROWSER_STATE,
 } = {}) {
   const calls = []
+  let listIndex = 0
   const driver = {
     calls,
     async call(tool, args = {}) {
       calls.push({ tool, args: clone(args) })
       switch (tool) {
         case 'list_windows': {
+          if (Array.isArray(listSequence)) {
+            const scripted = listSequence[Math.min(listIndex, listSequence.length - 1)] ?? []
+            listIndex += 1
+            return { structuredContent: { windows: clone(scripted) } }
+          }
           let rows = clone(windows)
           if (typeof args.pid === 'number') {
             rows = rows.filter((row) => Number(row.pid) === args.pid)
@@ -264,6 +273,116 @@ test('launch validates app, args and minimize before driver traffic', async () =
   )
   await assert.rejects(
     () => launch({ driver, lease, app: 'Code', minimize: 'yes' }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(driver.calls.length, 0)
+})
+
+test('launch forwards an AUMID (or bundleId) with app kept as the policy subject', async () => {
+  const notepadLease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
+
+  for (const extra of [{ aumid: NOTEPAD_AUMID }, { bundleId: NOTEPAD_AUMID }]) {
+    const driver = fakeDriver()
+    const out = await launch({
+      driver,
+      lease: notepadLease,
+      app: 'notepad.exe',
+      minimize: true,
+      ...extra,
+    })
+    assert.equal(out.ok, true)
+    assert.deepEqual(callsOf(driver, 'launch_app')[0].args, {
+      aumid: NOTEPAD_AUMID,
+      start_minimized: true,
+    })
+  }
+
+  // A bare AUMID has no app for the allow/deny check: fail closed before the driver.
+  const deniedDriver = fakeDriver()
+  await assert.rejects(
+    () => launch({ driver: deniedDriver, lease: notepadLease, aumid: NOTEPAD_AUMID }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(deniedDriver.calls.length, 0)
+})
+
+test('launch forwards path and derives the policy subject from its basename', async () => {
+  const driver = fakeDriver()
+  const out = await launch({
+    driver,
+    lease: { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } },
+    path: NOTEPAD_PATH,
+  })
+  assert.equal(out.ok, true)
+  assert.deepEqual(callsOf(driver, 'launch_app')[0].args, { path: NOTEPAD_PATH })
+
+  // The allow/deny check still applies to the derived basename.
+  await assert.rejects(
+    () => launch({
+      driver: fakeDriver(),
+      lease: { ...wsLease(), apps: { allow: ['chrome.exe'], deny: [] } },
+      path: NOTEPAD_PATH,
+    }),
+    (err) => err.code === 'APP_NOT_ALLOWED',
+  )
+})
+
+test('launch polls list_windows for an asynchronously created packaged window', async () => {
+  const driver = fakeDriver({
+    launchWindows: [],
+    launchPid: 42,
+    listSequence: [[], [CODE]],
+  })
+  let clock = 0
+  const sleep = async (ms) => { clock += ms }
+
+  const out = await launch({
+    driver,
+    lease: { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } },
+    app: 'notepad.exe',
+    aumid: NOTEPAD_AUMID,
+    now: () => clock,
+    sleep,
+    windowTimeoutMs: 300,
+    pollIntervalMs: 100,
+  })
+
+  assert.equal(targetKey(out.target), 'w:42:55')
+  assert.equal(callsOf(driver, 'list_windows').length, 2)
+  assert.deepEqual(callsOf(driver, 'list_windows')[0].args, { pid: 42 })
+})
+
+test('launch fails with the pid when no window ever appears', async () => {
+  const driver = fakeDriver({
+    launchWindows: [],
+    launchPid: 42,
+    listSequence: [[]],
+  })
+  await assert.rejects(
+    () => launch({
+      driver,
+      lease: { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } },
+      app: 'notepad.exe',
+      aumid: NOTEPAD_AUMID,
+      now: () => 0,
+      windowTimeoutMs: 0,
+    }),
+    (err) => err.code === 'CAPTURE_INVALID' && /pid 42/.test(err.message),
+  )
+  assert.equal(callsOf(driver, 'list_windows').length, 1)
+})
+
+test('launch rejects ambiguous selectors before driver traffic', async () => {
+  const driver = fakeDriver()
+  const lease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
+  await assert.rejects(
+    () => launch({
+      driver,
+      lease,
+      app: 'notepad.exe',
+      aumid: NOTEPAD_AUMID,
+      path: NOTEPAD_PATH,
+    }),
     (err) => err.code === 'BAD_ARGS',
   )
   assert.equal(driver.calls.length, 0)

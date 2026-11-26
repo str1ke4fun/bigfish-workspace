@@ -49,6 +49,9 @@ const COMMON_APPS = Object.freeze([
 ])
 const ACTOR = 'gui-kit-acceptance'
 const BUSY_PROBE = 'gui-kit-acceptance busy-probe'
+// Windows 11 Notepad is a packaged app: the driver refuses `name`/`path` with
+// background_unavailable and needs the AUMID for activation.
+const NOTEPAD_AUMID = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
 
 /** Every phase/id pair a skipped-only report may contain. */
 const PHASE_CHECKS = Object.freeze([
@@ -533,7 +536,21 @@ export async function runAcceptance({
               .filter(Boolean),
           )
           if (p2Target) existing.add(windowIdentityOf(p2Target))
-          const launched = await client.call('workspace.launch', { app: DEFAULT_APP, minimize: true })
+          let launched
+          try {
+            launched = await client.call('workspace.launch', {
+              app: DEFAULT_APP,
+              // Packaged Notepad: `name`/`path` may return
+              // background_unavailable. Do not fall back to them.
+              aumid: NOTEPAD_AUMID,
+              minimize: true,
+            })
+          } catch (error) {
+            throw new AcceptanceError(
+              `workspace.launch failed for AUMID ${NOTEPAD_AUMID}: ${String(error?.message ?? error)}`,
+              codeOf(error) || 'ACCEPTANCE_CHECK',
+            )
+          }
           expect(launched?.target?.pid, 'launch returned no window target')
           const launchedKey = windowIdentityOf(launched.target)
           expect(launchedKey, 'launch returned no window identity')

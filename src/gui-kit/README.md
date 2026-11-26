@@ -345,6 +345,7 @@ systemctl --user status gui-kit.service
 
 ## 已知限制
 
+- **打包应用要用 AUMID 启动。** `workspace.launch` 接受 `aumid`（或 `bundleId`）、`path`、`name`；`app` 仍用于租约的 allow/deny 检查，所以可以同时传 `app:"notepad.exe"` 和它的 AUMID。Win11 记事本、计算器等打包应用只用 `name`/`path` 时驱动可能返回 `background_unavailable`，需要传 AUMID（例如 `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`）。打包激活是异步的：驱动返回 `windows: []` 时 gui-kit 会按 pid 轮询窗口约 3 秒，仍没有窗口才报 `CAPTURE_INVALID`（消息带 pid）。
 - **`workspace.close` 只释放归属，不关进程。** 驱动上限里没有窗口关闭工具（`kill_app` 被刻意排除），所以它只把本租约启动/绑定的目标从归属表里移除，返回 `{ ok: true, closed: false, limited: "window_close_unavailable" | "tab_close_unavailable" }`。别把它当杀进程。
 - **`record.start` 必须显式给驱动侧目录。** `directory`（或 `output_dir`）必须是绝对 POSIX 或盘符路径，且已经存在；gui-kit 不会替你创建或猜一个目录。
 - **`detail` 只能收窄，不能放宽。** 租约里的 `detail`/`defaultDetail` 是天花板：调用方可以在每次 `observe.snapshot`/`web.snapshot` 里请求更低的等级（含 `none`），但请求高于授予等级，或跨族（`structure`↔`image`），一律 `MODE_DENIED`。`frames.start` 和 `web.state` 同样按授予等级执行：`structure`/`none` 不产生帧和截图。`targets.list` 只有 `full` 才显示窗口标题。

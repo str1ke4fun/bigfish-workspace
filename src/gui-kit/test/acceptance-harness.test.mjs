@@ -53,6 +53,7 @@ function makeFakeClient(options = {}) {
     typedValue = true,
     mediaPath = '/tmp/gui-kit-media/window-1.png',
     launchTarget = LAUNCHED,
+    launchError = null,
   } = options
   const calls = []
   const leases = new Map()
@@ -189,7 +190,10 @@ function makeFakeClient(options = {}) {
         return { ok: true, delivery: 'background' }
       }
 
-      if (name === 'workspace.launch') return { ok: true, target: launchTarget }
+      if (name === 'workspace.launch') {
+        if (launchError) throw launchError
+        return { ok: true, target: launchTarget }
+      }
       if (name === 'workspace.focus') return { ok: true, focused: true }
       if (name === 'workspace.browser') {
         return { ok: true, ...TAB, target: TAB }
@@ -339,6 +343,9 @@ test('a default live run types into the freshly launched Notepad, not the existi
   assert.equal(callsNamed(client, 'workspace.launch').length, 1)
   const launches = callsNamed(client, 'workspace.launch')
   assert.equal(launches[0].args.minimize, true)
+  assert.equal(launches[0].args.app, 'notepad.exe')
+  // Packaged Notepad must be activated by AUMID; name/path may be refused.
+  assert.equal(launches[0].args.aumid, 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App')
   const target = byId(r.results, 'P3.target')
   assert.equal(target.actual.launched, true)
   assert.equal(target.actual.pid, LAUNCHED.pid)
@@ -446,4 +453,23 @@ test('a launch that returns a pre-existing window is refused before typing', asy
   // The P1 observe probe also calls act.type (and is denied), so assert on the
   // fake's typed buffer instead: no text ever landed in the pre-existing window.
   assert.equal(client.typed, '', 'nothing was typed')
+})
+
+test('a missing Notepad AUMID fails P3 with the AUMID in the error and no fallback', async (t) => {
+  const outDir = tmpOut(t)
+  const client = makeFakeClient({
+    launchError: codedError('BACKGROUND_UNAVAILABLE', 'background_unavailable'),
+  })
+
+  const { result: r } = await runLive(client, outDir)
+
+  const target = byId(r.results, 'P3.target')
+  assert.equal(target.status, 'failed')
+  assert.equal(target.actual.code, 'BACKGROUND_UNAVAILABLE')
+  assert.match(target.actual.message, /Microsoft\.WindowsNotepad_8wekyb3d8bbwe!App/)
+  assert.equal(byId(r.results, 'P3.type').status, 'skipped')
+  assert.equal(client.typed, '', 'no fallback launch/type happened')
+  // Only the AUMID launch was attempted; no name fallback.
+  assert.equal(callsNamed(client, 'workspace.launch').length, 1)
+  assert.equal(callsNamed(client, 'workspace.launch')[0].args.aumid, 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App')
 })

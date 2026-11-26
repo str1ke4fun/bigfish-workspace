@@ -333,9 +333,16 @@ export function createCapabilities({
   map.set('workspace.launch', async (args = {}, lease) => launch({
     driver,
     lease,
+    // `app` stays the lease allow/deny subject; the selector is independent so
+    // a packaged app can pass app:'notepad.exe' plus its AUMID.
     app: args.app,
+    name: args.name,
+    aumid: args.aumid,
+    bundleId: aliasArg(args, 'bundleId', 'bundle_id'),
+    path: args.path,
     args: args.args,
     minimize: args.minimize,
+    now,
   }))
 
   map.set('workspace.place', async (args = {}, lease) => locked(args.target, lease, leases, now, () => place({
