@@ -1,0 +1,285 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+import { createServer } from '../lib/server.js'
+import { createService } from '../lib/service.js'
+import { GuiError } from '../lib/errors.js'
+
+function createFakeService() {
+  const bySecret = new Map()
+  let seq = 0
+  return {
+    driverExe: '',
+    async mintLease(spec = {}) {
+      seq += 1
+      const secret = `secret-${seq}`
+      const lease = { id: `lse_${seq}`, mode: spec.mode ?? 'managed' }
+      bySecret.set(secret, lease)
+      return { lease, secret }
+    },
+    revokeLease(id) {
+      for (const [secret, lease] of bySecret) {
+        if (lease.id === id) bySecret.delete(secret)
+      }
+      return true
+    },
+    setDriver(exe) {
+      this.driverExe = exe
+      return { exe }
+    },
+    status() {
+      return {
+        ok: true,
+        port: 0,
+        driver: null,
+        leases: { active: bySecret.size, total: bySecret.size },
+        claims: 0,
+      }
+    },
+    verify(secret) {
+      return bySecret.get(secret) ?? null
+    },
+    mediaPath(id) {
+      return join(tmpdir(), 'gui-kit-server-missing', id)
+    },
+    async call(name, args, secret) {
+      if (!bySecret.has(secret)) {
+        throw new GuiError('LEASE_REQUIRED', 'no lease')
+      }
+      if (name === 'targets.list') return []
+      if (name === 'observe.find') {
+        const tagged = []
+        Object.defineProperty(tagged, 'snapshotId', { value: 'snap-9', enumerable: false })
+        return tagged
+      }
+      throw new GuiError('UNKNOWN_CAPABILITY', `unknown capability: ${String(name)}`)
+    },
+  }
+}
+
+async function startServer(t, service = createFakeService()) {
+  const srv = createServer({ service, token: 'ctrl', port: 0 })
+  await srv.listen()
+  t.after(() => srv.close())
+  return { srv, service }
+}
+
+function post({ headers = {}, body } = {}) {
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body,
+  }
+}
+
+test('control token is required to mint a lease; call needs the lease secret', async (t) => {
+  const { srv } = await startServer(t)
+
+  const no = await fetch(`${srv.url}/control/leases`, post({ body: '{}' }))
+  assert.equal(no.status, 401)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'observe' }) }),
+  )
+  assert.equal(mint.status, 200)
+  const { lease, secret } = await mint.json()
+  assert.equal(lease.mode, 'observe')
+
+  const bad = await fetch(
+    `${srv.url}/call`,
+    post({ body: JSON.stringify({ name: 'targets.list', args: {} }) }),
+  )
+  assert.equal(bad.status, 401)
+
+  const good = await fetch(
+    `${srv.url}/call`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ name: 'targets.list', args: {} }),
+    }),
+  )
+  assert.equal(good.status, 200)
+  assert.deepEqual(await good.json(), { ok: true, result: [] })
+})
+
+test('health is unauthenticated; state requires the control token', async (t) => {
+  const { srv } = await startServer(t)
+
+  const health = await fetch(`${srv.url}/health`)
+  assert.equal(health.status, 200)
+  assert.equal((await health.json()).ok, true)
+
+  const denied = await fetch(`${srv.url}/control/state`)
+  assert.equal(denied.status, 401)
+
+  const state = await fetch(`${srv.url}/control/state`, { headers: { 'X-Control-Token': 'ctrl' } })
+  assert.equal(state.status, 200)
+  assert.equal((await state.json()).ok, true)
+})
+
+test('revoke returns 200 and the next call is 401', async (t) => {
+  const { srv } = await startServer(t)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'managed' }) }),
+  )
+  const { lease, secret } = await mint.json()
+
+  const revoke = await fetch(
+    `${srv.url}/control/leases/${encodeURIComponent(lease.id)}/revoke`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: '{}' }),
+  )
+  assert.equal(revoke.status, 200)
+  assert.deepEqual(await revoke.json(), { ok: true, revoked: true })
+
+  const after = await fetch(
+    `${srv.url}/call`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ name: 'targets.list', args: {} }),
+    }),
+  )
+  assert.equal(after.status, 401)
+})
+
+test('unknown capability is 404 and malformed JSON is 400', async (t) => {
+  const { srv } = await startServer(t)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'managed' }) }),
+  )
+  const { secret } = await mint.json()
+
+  const unknown = await fetch(
+    `${srv.url}/call`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ name: 'nope.nope', args: {} }),
+    }),
+  )
+  assert.equal(unknown.status, 404)
+  assert.equal((await unknown.json()).code, 'UNKNOWN_CAPABILITY')
+
+  const malformed = await fetch(
+    `${srv.url}/call`,
+    post({ headers: { Authorization: `Bearer ${secret}` }, body: '{' }),
+  )
+  assert.equal(malformed.status, 400)
+  assert.equal((await malformed.json()).code, 'BAD_ARGS')
+})
+
+test('request bodies are limited to 1 MB', async (t) => {
+  const { srv } = await startServer(t)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'managed' }) }),
+  )
+  const { secret } = await mint.json()
+
+  const huge = JSON.stringify({ name: 'targets.list', args: { pad: 'x'.repeat(1024 * 1024 + 32) } })
+  const response = await fetch(
+    `${srv.url}/call`,
+    post({ headers: { Authorization: `Bearer ${secret}` }, body: huge }),
+  )
+  assert.equal(response.status, 413)
+  assert.equal((await response.json()).code, 'BAD_ARGS')
+})
+
+test('media requires a lease and reports a missing id as 404', async (t) => {
+  const { srv } = await startServer(t)
+
+  const denied = await fetch(`${srv.url}/media/2026-01-01/x.png`)
+  assert.equal(denied.status, 401)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'observe' }) }),
+  )
+  const { secret } = await mint.json()
+
+  const missing = await fetch(`${srv.url}/media/2026-01-01/x.png`, {
+    headers: { Authorization: `Bearer ${secret}` },
+  })
+  assert.equal(missing.status, 404)
+})
+
+test('the control plane forwards the driver path', async (t) => {
+  const { srv, service } = await startServer(t)
+
+  const ok = await fetch(
+    `${srv.url}/control/config/driver`,
+    post({
+      headers: { 'X-Control-Token': 'ctrl' },
+      body: JSON.stringify({ exe: 'C:\\tools\\cua-driver.exe' }),
+    }),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(service.driverExe, 'C:\\tools\\cua-driver.exe')
+})
+
+test('the real service rejects a driver path without .exe', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gui-kit-server-driver-'))
+  const service = createService({ root, config: { port: 0 } })
+  const srv = createServer({ service, token: 'ctrl', port: 0 })
+  await srv.listen()
+  t.after(async () => {
+    await srv.close()
+    service.dispose()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const bad = await fetch(
+    `${srv.url}/control/config/driver`,
+    post({
+      headers: { 'X-Control-Token': 'ctrl' },
+      body: JSON.stringify({ exe: 'cua-driver' }),
+    }),
+  )
+  assert.equal(bad.status, 400)
+  assert.equal((await bad.json()).code, 'BAD_ARGS')
+
+  const empty = await fetch(
+    `${srv.url}/control/config/driver`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ exe: '' }) }),
+  )
+  assert.equal(empty.status, 400)
+
+  const ok = await fetch(
+    `${srv.url}/control/config/driver`,
+    post({
+      headers: { 'X-Control-Token': 'ctrl' },
+      body: JSON.stringify({ exe: 'C:\\tools\\cua-driver.exe' }),
+    }),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(service.status().driver, null)
+})
+
+test('a non-enumerable snapshotId is copied into the wire envelope', async (t) => {
+  const { srv } = await startServer(t)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'observe' }) }),
+  )
+  const { secret } = await mint.json()
+
+  const response = await fetch(
+    `${srv.url}/call`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ name: 'observe.find', args: { query: 'x' } }),
+    }),
+  )
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.deepEqual(body.result, [])
+  assert.equal(body.snapshotId, 'snap-9')
+})

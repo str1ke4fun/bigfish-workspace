@@ -20,12 +20,14 @@ const TABLE = [
   ['WEB_BIND_FAILED', 404, false],
   ['NO_NEW_FRAME', 404, true],
   ['WATCH_NOT_FOUND', 404, false],
+  ['UNKNOWN_CAPABILITY', 404, false],
   // 409 — busy, stale or unavailable delivery
   ['TARGET_BUSY', 409, true],
   ['BACKGROUND_UNAVAILABLE', 409, false],
   // 400 — malformed capture request
   ['CAPTURE_REQUIRED', 400, false],
   ['CAPTURE_INVALID', 400, false],
+  ['TOOL_NOT_ALLOWED', 400, false],
   // 429 — rate/budget pressure
   ['RATE_LIMITED', 429, true],
   ['ACTION_BUDGET', 429, false],
@@ -33,6 +35,8 @@ const TABLE = [
   ['DRIVER_NOT_FOUND', 500, false],
   ['DRIVER_EXIT', 500, true],
   ['DRIVER_TOOLS_MISSING', 500, false],
+  // 503 — driver not connected yet / starting again
+  ['DRIVER_NOT_CONNECTED', 503, true],
 ]
 
 /**

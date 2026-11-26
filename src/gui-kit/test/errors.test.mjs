@@ -27,12 +27,15 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     TARGET_GONE: 404,
     CAPTURE_REQUIRED: 400,
     CAPTURE_INVALID: 400,
+    TOOL_NOT_ALLOWED: 400,
     BACKGROUND_UNAVAILABLE: 409,
     RATE_LIMITED: 429,
     ACTION_BUDGET: 429,
     DRIVER_NOT_FOUND: 500,
     DRIVER_EXIT: 500,
     DRIVER_TOOLS_MISSING: 500,
+    DRIVER_NOT_CONNECTED: 503,
+    UNKNOWN_CAPABILITY: 404,
     WEB_NOT_READY: 404,
     WEB_BIND_FAILED: 404,
     NO_NEW_FRAME: 404,
@@ -42,6 +45,9 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
   for (const [code, status] of Object.entries(expected)) {
     assert.equal(httpStatusFor(code), status, code)
   }
+  assert.equal(CODES.DRIVER_NOT_CONNECTED.retryable, true)
+  assert.equal(CODES.TOOL_NOT_ALLOWED.retryable, false)
+  assert.equal(CODES.UNKNOWN_CAPABILITY.retryable, false)
 })
 
 test('GuiError carries details, retryability and a JSON form', () => {

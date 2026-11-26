@@ -203,9 +203,14 @@ function normalizeReason(reason) {
  *   audit?: { write(entry: object): unknown },
  *   ttlDefault?: number,
  *   pruneAfterMs?: number,
+ *   onRevoke?: (lease: object) => void,
+ *   onExpire?: (lease: object) => void,
  * }} [options]
  *   `pruneAfterMs` is how long an expired/revoked lease stays visible in
  *   `get`/`list`/`status` before its record (and budget state) is removed.
+ *   `onRevoke`/`onExpire` run once when a lease transitions to that state, so
+ *   the service can release its claims and stop an unneeded driver. Hook
+ *   failures are swallowed like audit failures.
  * @returns {{
  *   create(spec?: object): { lease: object, secret: string },
  *   verify(secret: string): object | null,
@@ -221,10 +226,18 @@ export function createLeaseStore({
   audit,
   ttlDefault = DEFAULT_TTL_MS,
   pruneAfterMs = DEFAULT_PRUNE_AFTER_MS,
+  onRevoke,
+  onExpire,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('lease now must be a function')
   if (audit !== undefined && (audit === null || typeof audit.write !== 'function')) {
     throw new TypeError('lease audit must expose write(entry)')
+  }
+  if (onRevoke !== undefined && typeof onRevoke !== 'function') {
+    throw new TypeError('lease onRevoke must be a function')
+  }
+  if (onExpire !== undefined && typeof onExpire !== 'function') {
+    throw new TypeError('lease onExpire must be a function')
   }
   if (typeof ttlDefault !== 'number' || !Number.isFinite(ttlDefault) || ttlDefault <= 0) {
     throw new TypeError('lease ttlDefault must be a positive finite number')
@@ -258,6 +271,16 @@ export function createLeaseStore({
     }
   }
 
+  /** Run a lifecycle hook once; a broken hook must not break the lease op. */
+  function notify(hook, record) {
+    if (!hook) return
+    try {
+      hook(snapshot(record))
+    } catch {
+      // The store stays authoritative even when a consumer hook fails.
+    }
+  }
+
   function clearTimer(record) {
     if (record.timer) {
       clearTimeout(record.timer)
@@ -271,6 +294,7 @@ export function createLeaseStore({
     record.revokedAt = Number.isFinite(at) ? at : record.lease.expiresAt
     clearTimer(record)
     emit({ event: 'lease.expire', leaseId: record.lease.id })
+    notify(onExpire, record)
     return true
   }
 
@@ -441,6 +465,7 @@ export function createLeaseStore({
     record.revokedAt = currentTime() ?? record.lease.expiresAt
     clearTimer(record)
     emit({ event: 'lease.revoke', leaseId: record.lease.id, reason: record.revokedReason })
+    notify(onRevoke, record)
     return true
   }
 
