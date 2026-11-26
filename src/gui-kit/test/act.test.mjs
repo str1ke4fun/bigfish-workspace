@@ -170,6 +170,26 @@ test('x/y clicks require captureId and cannot be mixed with ref', async () => {
     count: 2,
     delivery_mode: 'background',
   })
+
+  // An empty ref is treated as absent, so coordinates are still usable.
+  const fallback = await click({
+    driver,
+    lease: lease(),
+    target: TARGET,
+    ref: '',
+    x: 3,
+    y: 4,
+    captureId: 'cap-2',
+  })
+  assert.equal(fallback.delivery, 'background')
+  assert.deepEqual(actionCalls(driver)[1].args, {
+    pid: 2,
+    window_id: 5,
+    x: 3,
+    y: 4,
+    capture_id: 'cap-2',
+    delivery_mode: 'background',
+  })
 })
 
 /* ----------------------------------------------------------- input/detail */
@@ -306,6 +326,21 @@ test('pressKey maps modifiers and rejects system-level keys/combos', async () =>
     { key: 'tab', modifiers: ['alt'] },
     { key: 'a', modifiers: ['win'] },
     { key: 'ctrl+n' },
+    // Aliases must not slip past the allowlist as host-level combos.
+    { key: 'esc', modifiers: ['ctrl', 'shift'] },
+    { key: 'del', modifiers: ['ctrl', 'alt'] },
+    { key: 'lwin' },
+    { key: 'rwin' },
+    { key: 'leftwin' },
+    { key: 'rightwin' },
+    { key: 'os' },
+    { key: 'super' },
+    { key: 'meta' },
+    { key: 'cmd' },
+    { key: 'windows' },
+    { key: 'a', modifiers: ['super'] },
+    // Unlisted keys are refused too.
+    { key: 'insert' },
   ]) {
     await assert.rejects(
       () => pressKey({ driver, lease: lease(), target: TARGET, ...args }),
@@ -314,6 +349,22 @@ test('pressKey maps modifiers and rejects system-level keys/combos', async () =>
     )
   }
   assert.equal(actionCalls(driver).length, 1)
+})
+
+test('pressKey accepts only allowlisted safe keys', async () => {
+  const driver = fakeDriver()
+  const keys = [
+    'a', 'Z', '7', 'space', 'tab', 'enter', 'return', 'escape',
+    'backspace', 'delete', 'up', 'down', 'left', 'right', 'home', 'end',
+    'pageup', 'pagedown', 'f1', 'f12',
+  ]
+  for (const key of keys) {
+    await pressKey({ driver, lease: lease(), target: TARGET, key })
+  }
+  assert.deepEqual(
+    actionCalls(driver).map((call) => call.args.key),
+    keys.map((key) => key.toLowerCase()),
+  )
 })
 
 /* ------------------------------------------------------- scroll/drag/menu/value */
@@ -575,7 +626,14 @@ test('app not allowed is rejected by target resolution', async () => {
 
 test('result spreads driver fields without overriding ok/delivery', async () => {
   const driver = fakeDriver({
-    actionResult: { structuredContent: { ok: false, snapshot_id: 's9', moved: true } },
+    actionResult: {
+      structuredContent: {
+        ok: false,
+        delivery: 'foreground',
+        snapshot_id: 's9',
+        moved: true,
+      },
+    },
   })
   const out = await click({ driver, lease: lease(), target: TARGET, ref: 's1:2' })
   assert.deepEqual(out, {

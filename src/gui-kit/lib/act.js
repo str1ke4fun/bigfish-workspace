@@ -25,11 +25,24 @@ import { findWindowTarget } from './targets.js'
 
 /** 允许的 delivery；`foreground` 还要求 `lease.mode === 'exclusive'`。 */
 const DELIVERIES = Object.freeze(['background', 'foreground'])
-/** 单独按这些键等于操作宿主系统，不是操作目标窗口。 */
-const SYSTEM_KEYS = new Set(['win', 'windows', 'super', 'meta', 'cmd'])
 /** 驱动只接受这三个修饰键（与 host-cua v1 一致）。 */
 const MODIFIERS = Object.freeze(['ctrl', 'shift', 'alt'])
+/**
+ * 允许按下的单键：字母、数字、导航/编辑键与 F1–F12。按白名单而不是黑名单，
+ * 因为别名（`esc`、`del`、`lwin`…）会让黑名单漏掉宿主级组合。没有列出的
+ * 一律拒绝。
+ */
+const SAFE_KEYS = new Set([
+  ...'abcdefghijklmnopqrstuvwxyz'.split(''),
+  ...'0123456789'.split(''),
+  'space', 'tab', 'enter', 'return', 'escape', 'backspace', 'delete',
+  'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
+  ...Array.from({ length: 12 }, (_, index) => `f${index + 1}`),
+])
+/** 键名/修饰符里出现这些片段就是在操作宿主系统。 */
+const HOST_KEY_PARTS = ['win', 'super', 'meta', 'cmd', 'os']
 const SCROLL_DIRECTIONS = new Set(['up', 'down', 'left', 'right'])
+
 
 /**
  * 凭据形态。故意窄：宁可漏掉一句，也不要把普通代码/中文当成秘密。
@@ -112,10 +125,10 @@ function resolveDelivery(lease, delivery) {
   return mode
 }
 
-/** 可选的 ref：缺失为 ''，给了就必须是非空字符串。 */
+/** 可选的 ref：缺失/空字符串视为未提供，非字符串或纯空白报错。 */
 function optionalRef(ref) {
   if (ref === undefined || ref === null) return ''
-  if (typeof ref !== 'string' || !ref.trim()) bad('ref must be a non-empty string')
+  if (typeof ref !== 'string') bad('ref must be a string')
   return ref.trim()
 }
 
@@ -155,12 +168,14 @@ function optionalCount(count) {
   return value
 }
 
-/** 单个按键：小写、单 token；`ctrl+n` 这种要用 modifiers 分开传。 */
+/** 单个按键：小写、必须在安全白名单里；`ctrl+n` 要用 modifiers 分开传。 */
 function normalizeKey(key) {
   if (typeof key !== 'string') bad('pressKey requires a key')
   const value = key.trim().toLowerCase()
-  if (!/^[a-z0-9]+$/.test(value)) bad(`pressKey does not support key: ${key}`)
-  if (SYSTEM_KEYS.has(value)) bad(`pressKey refuses system key: ${value}`)
+  const hostKey = HOST_KEY_PARTS.some((part) => value.includes(part))
+  if (!value || hostKey || !SAFE_KEYS.has(value)) {
+    bad(`pressKey does not support key: ${key}`)
+  }
   return value
 }
 
@@ -171,7 +186,10 @@ function normalizeModifiers(modifiers) {
   for (const raw of modifiers) {
     if (typeof raw !== 'string') bad('pressKey modifiers must be strings')
     const value = raw.trim().toLowerCase()
-    if (!MODIFIERS.includes(value)) bad('pressKey modifiers must be ctrl, shift or alt')
+    const hostModifier = HOST_KEY_PARTS.some((part) => value.includes(part))
+    if (hostModifier || !MODIFIERS.includes(value)) {
+      bad('pressKey modifiers must be ctrl, shift or alt')
+    }
     if (!out.includes(value)) out.push(value)
   }
   return out
@@ -326,7 +344,9 @@ function actionResponse(delivery, result) {
   const state = result?.structuredContent
   if (state && typeof state === 'object' && !Array.isArray(state)) {
     for (const [key, value] of Object.entries(state)) {
-      if (key === 'ok') continue
+      // `ok` and `delivery` are authoritative here: a driver echo must not
+      // claim success/failure or a different delivery mode.
+      if (key === 'ok' || key === 'delivery') continue
       out[key] = value
     }
   }
