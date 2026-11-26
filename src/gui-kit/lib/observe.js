@@ -29,6 +29,15 @@ const HIDDEN_TITLE = '[标题已隐藏]'
 const MAX_TITLE_CHARS = 200
 
 /**
+ * Last tree snapshot per window, keyed by `pid:windowId`, so `find`/`verify`
+ * can answer from the tree the caller most recently observed. Only tree-bearing
+ * snapshots are stored: a metadata-only (`none`) or image-only snapshot carries
+ * no elements to query, so it must not evict a usable tree.
+ */
+const MAX_CACHED_SNAPSHOTS = 64
+const snapshotCache = new Map()
+
+/**
  * Roles whose *name* is structural (a button label), not page content.
  * Deliberately narrow: container roles (`list`, `toolbar`, `scrollbar`) and
  * `link` often derive their name from surrounding content, so their names are
@@ -364,6 +373,119 @@ function displayAllowed(lease, id) {
   return scope === 'any' || scope === id.trim().toLowerCase()
 }
 
+/** Exact `pid:windowId` key; a missing/empty part is never a valid identity. */
+function cacheKeyOf(pid, windowId) {
+  const pidText = asString(pid).trim()
+  const windowText = asString(windowId).trim()
+  if (!pidText || !windowText) return null
+  return `${pidText}:${windowText}`
+}
+
+/** Replace the last tree snapshot for this window (a new snapshot wins). */
+function rememberSnapshot(window, elements, snapshotId) {
+  const key = cacheKeyOf(window?.pid, window?.windowId)
+  if (!key) return
+  // Delete before set so Map insertion order tracks freshness for eviction.
+  snapshotCache.delete(key)
+  snapshotCache.set(key, { elements, snapshotId: asString(snapshotId) })
+  while (snapshotCache.size > MAX_CACHED_SNAPSHOTS) {
+    snapshotCache.delete(snapshotCache.keys().next().value)
+  }
+}
+
+/**
+ * Capture one already-resolved window at a validated detail level.
+ *
+ * Internal: `snapshot` resolves the target and detail first. Besides the wire
+ * snapshot it returns the *raw* normalized rows so query helpers can match on
+ * content before redacting; callers must never hand `rawElements` out.
+ */
+async function captureWindow({
+  driver,
+  window,
+  level,
+  screenshot,
+  maxElements,
+  maxDimension,
+  query,
+  since,
+  media,
+}) {
+  const snap = {
+    target: { kind: 'window', pid: window.pid, windowId: window.windowId },
+    app: window.app,
+    title: safeTitle(window.title, level),
+    bounds: window.bounds,
+    display: null,
+    minimized: window.minimized,
+    snapshotId: '',
+    captureId: '',
+    image: null,
+    source: 'uia',
+    elements: [],
+    truncated: false,
+  }
+
+  // `none` is metadata-only: never touch get_window_state.
+  if (level === 'none') return { snapshot: snap, rawElements: [] }
+
+  const wantedTree = level !== 'image'
+  // v1 `full` = tree + screenshot. `screenshot:false` is the explicit opt-out;
+  // `structure`/`none` can never opt into an image.
+  const wantedImage = level === 'image' || (level === 'full' && screenshot !== false)
+  if (wantedImage && (!media || typeof media.saveImage !== 'function')) {
+    throw new GuiError('BAD_ARGS', 'snapshot with a screenshot requires media.saveImage')
+  }
+
+  const args = {
+    pid: window.pid,
+    window_id: window.windowId,
+    include_accessibility_tree: wantedTree,
+    include_screenshot: wantedImage,
+    max_elements: normalizeMaxElements(maxElements),
+  }
+  if (wantedTree) args.tree_format = 'elements'
+  if (wantedImage) args.max_image_dimension = normalizeMaxDimension(maxDimension)
+  if (query !== undefined && query !== null && asString(query) !== '') {
+    args.query = asString(query)
+  }
+  if (since !== undefined && since !== null && asString(since) !== '') {
+    args.since = asString(since)
+  }
+
+  const result = await callDriver(driver, 'get_window_state', args)
+  if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
+  const state = stateOf(result)
+
+  let rawElements = []
+  if (wantedTree) {
+    rawElements = normalizeElements(state.elements, 'uia')
+    rememberSnapshot(window, rawElements, state.snapshot_id ?? state.snapshotId)
+    snap.elements = redactElements(rawElements, level)
+  }
+
+  if (wantedImage) {
+    const buffer = imageBufferOf(result, state)
+    if (!buffer) {
+      if (level === 'image') {
+        throw new GuiError('CAPTURE_INVALID', 'driver returned no screenshot')
+      }
+    } else {
+      const saved = await media.saveImage(buffer, { prefix: 'window', ext: 'png' })
+      if (!saved || typeof saved.path !== 'string' || !saved.path) {
+        throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
+      }
+      snap.image = { path: saved.path, ...imageDimensions(state, buffer) }
+    }
+  }
+
+  snap.display = asString(state.display) || null
+  snap.snapshotId = asString(state.snapshot_id ?? state.snapshotId)
+  snap.captureId = asString(state.capture_id ?? state.captureId)
+  snap.truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
+  return { snapshot: snap, rawElements }
+}
+
 /**
  * Observe one window. Target validation and allow/deny run first through
  * `findWindowTarget`; the driver is only asked for content after that.
@@ -406,75 +528,17 @@ export async function snapshot({
     throw new GuiError('BAD_ARGS', `unknown detail: ${String(level)}`)
   }
 
-  const snap = {
-    target: { kind: 'window', pid: window.pid, windowId: window.windowId },
-    app: window.app,
-    title: safeTitle(window.title, level),
-    bounds: window.bounds,
-    display: null,
-    minimized: window.minimized,
-    snapshotId: '',
-    captureId: '',
-    image: null,
-    source: 'uia',
-    elements: [],
-    truncated: false,
-  }
-
-  // `none` is metadata-only: never touch get_window_state.
-  if (level === 'none') return snap
-
-  const wantedTree = level !== 'image'
-  // v1 `full` = tree + screenshot. `screenshot:false` is the explicit opt-out;
-  // `structure`/`none` can never opt into an image.
-  const wantedImage = level === 'image' || (level === 'full' && screenshot !== false)
-  if (wantedImage && (!media || typeof media.saveImage !== 'function')) {
-    throw new GuiError('BAD_ARGS', 'snapshot with a screenshot requires media.saveImage')
-  }
-
-  const args = {
-    pid: window.pid,
-    window_id: window.windowId,
-    include_accessibility_tree: wantedTree,
-    include_screenshot: wantedImage,
-    max_elements: normalizeMaxElements(maxElements),
-  }
-  if (wantedTree) args.tree_format = 'elements'
-  if (wantedImage) args.max_image_dimension = normalizeMaxDimension(maxDimension)
-  if (query !== undefined && query !== null && asString(query) !== '') {
-    args.query = asString(query)
-  }
-  if (since !== undefined && since !== null && asString(since) !== '') {
-    args.since = asString(since)
-  }
-
-  const result = await callDriver(driver, 'get_window_state', args)
-  if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
-  const state = stateOf(result)
-
-  if (wantedTree) {
-    snap.elements = redactElements(normalizeElements(state.elements, 'uia'), level)
-  }
-
-  if (wantedImage) {
-    const buffer = imageBufferOf(result, state)
-    if (!buffer) {
-      if (level === 'image') {
-        throw new GuiError('CAPTURE_INVALID', 'driver returned no screenshot')
-      }
-    } else {
-      const saved = await media.saveImage(buffer, { prefix: 'window', ext: 'png' })
-      if (!saved || typeof saved.path !== 'string' || !saved.path) {
-        throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
-      }
-      snap.image = { path: saved.path, ...imageDimensions(state, buffer) }
-    }
-  }
-
-  snap.display = asString(state.display) || null
-  snap.snapshotId = asString(state.snapshot_id ?? state.snapshotId)
-  snap.captureId = asString(state.capture_id ?? state.captureId)
-  snap.truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
+  const { snapshot: snap } = await captureWindow({
+    driver,
+    window,
+    level,
+    screenshot,
+    maxElements,
+    maxDimension,
+    query,
+    since,
+    media,
+  })
   return snap
 }
 
@@ -534,4 +598,276 @@ export async function displaySnapshot({ driver, lease, media, maxDimension } = {
   }
   const { width, height } = imageDimensions(state, buffer)
   return { display, width, height, image: { path: saved.path, width, height } }
+}
+
+// ---------------------------------------------------------------------------
+// Query helpers: find / diff / verify
+// ---------------------------------------------------------------------------
+
+const PREDICATE_KINDS = new Set(['exists', 'text', 'enabled', 'visible'])
+
+/** Does this candidate look like a since-diff payload? */
+function diffCandidate(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const nested = value.diff && typeof value.diff === 'object' && !Array.isArray(value.diff)
+    ? value.diff
+    : null
+  const looksLikeDiff = [nested, value].some((source) => (
+    source
+    && ['added', 'changed', 'removed'].some((key) => (
+      Array.isArray(source[key] ?? source[`${key}_elements`])
+    ))
+  ))
+  return looksLikeDiff ? value : null
+}
+
+/**
+ * Pull the diff payload out of a driver result. `get_window_state({ since })`
+ * may answer with `{ added, changed, removed }` at the top level or nested
+ * under `diff`, in structured content or a JSON text block.
+ */
+function diffStateOf(result) {
+  if (!result || typeof result !== 'object') return {}
+
+  const fromStructured = diffCandidate(result.structuredContent)
+  if (fromStructured) return fromStructured
+
+  for (const value of parsedTextBlocks(result)) {
+    const candidate = diffCandidate(value)
+    if (candidate) return candidate
+  }
+  return diffCandidate(result) ?? {}
+}
+
+function diffRows(state, key) {
+  const source = state.diff && typeof state.diff === 'object' && !Array.isArray(state.diff)
+    ? state.diff
+    : state
+  return normalizeElements(
+    source[key] ?? source[`${key}_elements`] ?? state[key] ?? [],
+    'uia',
+  )
+}
+
+/** Is this row visible? A minimized window is not; an explicit empty frame is not. */
+function elementVisible(element, minimized) {
+  if (minimized) return false
+  const frame = element?.frame
+  if (!frame || typeof frame !== 'object') return true
+  const width = Number(frame.width)
+  const height = Number(frame.height)
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return true
+  return width > 0 && height > 0
+}
+
+/**
+ * Resolve the target/app policy and return the tree to answer a query from.
+ *
+ * A cached tree is reused when present; otherwise a fresh tree snapshot is
+ * taken (never a screenshot). `none`/`image` leases have no tree to query:
+ * their queries see an empty view rather than capturing content the lease
+ * forbids.
+ *
+ * The raw rows are returned with the *current* lease's detail so `find`/`verify`
+ * can redact to exactly the level this caller is allowed to see.
+ */
+async function snapshotView({ driver, lease, target }) {
+  const window = await findWindowTarget(driver, target, lease?.apps)
+  const level = resolveDetail(lease, window.app)
+
+  if (level === 'none' || level === 'image') {
+    return { elements: [], snapshotId: '', level, minimized: window.minimized }
+  }
+
+  const key = cacheKeyOf(window.pid, window.windowId)
+  const cached = key ? snapshotCache.get(key) : null
+  if (cached) {
+    return {
+      elements: cached.elements,
+      snapshotId: cached.snapshotId,
+      level,
+      minimized: window.minimized,
+    }
+  }
+
+  const { snapshot: snap, rawElements } = await captureWindow({
+    driver,
+    window,
+    level,
+    screenshot: false,
+  })
+  return {
+    elements: rawElements,
+    snapshotId: snap.snapshotId,
+    level,
+    minimized: window.minimized,
+  }
+}
+
+/**
+ * Query the cached tree for elements whose name or role contains `query`
+ * (case-insensitive). Matching sees the raw tree; returned rows are redacted
+ * to the lease's detail, so `structure` can find a `[text:N]` row but never
+ * read its content.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
+ * @param {string} options.query Required, non-empty.
+ * @returns {Promise<object[]>} Redacted elements (newest snapshot order)
+ */
+export async function find({ driver, lease, target, query } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    throw new GuiError('BAD_ARGS', 'find requires a driver')
+  }
+  if (typeof query !== 'string' || query.trim() === '') {
+    throw new GuiError('BAD_ARGS', 'find requires a non-empty query')
+  }
+  const needle = query.trim().toLowerCase()
+
+  const view = await snapshotView({ driver, lease, target })
+  const matches = view.elements.filter((element) => (
+    asString(element.name).toLowerCase().includes(needle)
+    || asString(element.role).toLowerCase().includes(needle)
+  ))
+  return redactElements(matches, view.level)
+}
+
+/**
+ * Read the driver's since-diff for a window and normalize/redact each side.
+ *
+ * `since` may be supplied by the caller or default to the snapshot id of the
+ * window's last cached tree. With neither available the call is `BAD_ARGS`
+ * (a diff needs a baseline) before any driver traffic.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
+ * @param {string} [options.since] Snapshot id to diff from.
+ * @returns {Promise<{ added: object[], changed: object[], removed: object[] }>}
+ */
+export async function diff({ driver, lease, target, since } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    throw new GuiError('BAD_ARGS', 'diff requires a driver')
+  }
+  if (since !== undefined && since !== null && typeof since !== 'string') {
+    throw new GuiError('BAD_ARGS', 'diff requires since to be a string')
+  }
+
+  let baseline = typeof since === 'string' ? since.trim() : ''
+  if (!baseline && target?.kind === 'window') {
+    const key = cacheKeyOf(target.pid, target.windowId)
+    baseline = key ? asString(snapshotCache.get(key)?.snapshotId).trim() : ''
+  }
+  if (!baseline) {
+    throw new GuiError('BAD_ARGS', 'diff requires since (no cached snapshot)')
+  }
+
+  const window = await findWindowTarget(driver, target, lease?.apps)
+  const level = resolveDetail(lease, window.app)
+  if (level === 'none' || level === 'image') {
+    throw new GuiError('DETAIL_NONE', 'diff requires a tree-capable detail')
+  }
+
+  const result = await callDriver(driver, 'get_window_state', {
+    pid: window.pid,
+    window_id: window.windowId,
+    include_accessibility_tree: true,
+    include_screenshot: false,
+    tree_format: 'elements',
+    since: baseline,
+  })
+  if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
+
+  const state = diffStateOf(result)
+  return {
+    added: redactElements(diffRows(state, 'added'), level),
+    changed: redactElements(diffRows(state, 'changed'), level),
+    removed: redactElements(diffRows(state, 'removed'), level),
+  }
+}
+
+/** Normalize one predicate, rejecting malformed input as BAD_ARGS. */
+function normalizePredicate(predicate, index) {
+  if (!predicate || typeof predicate !== 'object' || Array.isArray(predicate)) {
+    throw new GuiError('BAD_ARGS', `predicate ${index} must be an object`)
+  }
+  const kind = typeof predicate.kind === 'string'
+    ? predicate.kind.trim().toLowerCase()
+    : ''
+  if (!PREDICATE_KINDS.has(kind)) {
+    throw new GuiError('BAD_ARGS', `predicate ${index} has an unknown kind`)
+  }
+
+  // `ref` may be numeric, but it is compared as an exact string: 0 is "0",
+  // never empty, and "1" never matches "01".
+  const ref = typeof predicate.ref === 'string'
+    ? predicate.ref
+    : (typeof predicate.ref === 'number' && Number.isFinite(predicate.ref) ? String(predicate.ref) : '')
+  if (!ref) {
+    throw new GuiError('BAD_ARGS', `predicate ${index} requires a ref`)
+  }
+
+  if (kind === 'text') {
+    if (typeof predicate.text !== 'string' || predicate.text.trim() === '') {
+      throw new GuiError('BAD_ARGS', `text predicate ${index} requires text`)
+    }
+    return { kind, ref, needle: predicate.text.trim().toLowerCase() }
+  }
+  return { kind, ref }
+}
+
+/**
+ * Assert predicates against the cached tree. One `{ kind, ok }` per predicate;
+ * a ref that is not in the snapshot yields `{ ok:false, code:'TARGET_GONE' }`.
+ * Results never carry the element's name or value, only booleans and codes.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
+ * @param {{ kind: 'exists'|'text'|'enabled'|'visible', ref?: string|number, text?: string }[]} options.predicates
+ * @returns {Promise<{ kind: string, ok: boolean, code?: string }[]>}
+ */
+export async function verify({ driver, lease, target, predicates } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    throw new GuiError('BAD_ARGS', 'verify requires a driver')
+  }
+  if (!Array.isArray(predicates)) {
+    throw new GuiError('BAD_ARGS', 'verify requires a predicates array')
+  }
+  if (predicates.length === 0) return []
+  const normalized = predicates.map(normalizePredicate)
+
+  const view = await snapshotView({ driver, lease, target })
+  const byRef = new Map()
+  for (const element of view.elements) {
+    const ref = asString(element.ref).trim()
+    if (ref) byRef.set(ref, element)
+  }
+
+  return normalized.map((predicate) => {
+    const element = byRef.get(predicate.ref)
+    if (!element) return { kind: predicate.kind, ok: false, code: 'TARGET_GONE' }
+
+    switch (predicate.kind) {
+      case 'exists':
+        return { kind: 'exists', ok: true }
+      case 'text': {
+        const ok = asString(element.name).toLowerCase().includes(predicate.needle)
+          || asString(element.value).toLowerCase().includes(predicate.needle)
+        return { kind: 'text', ok }
+      }
+      case 'enabled':
+        // Absent state is unknown, not "enabled": only an explicit true passes.
+        return { kind: 'enabled', ok: element.enabled === true }
+      case 'visible':
+        return { kind: 'visible', ok: elementVisible(element, view.minimized) }
+      default:
+        // Unreachable: normalizePredicate rejected anything else.
+        return { kind: predicate.kind, ok: false }
+    }
+  })
 }
