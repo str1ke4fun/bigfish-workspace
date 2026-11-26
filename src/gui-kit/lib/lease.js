@@ -129,7 +129,9 @@ function normalizeSpec(provided, ttlDefault) {
   const defaultInput = readEnum(provided.defaultInput, INPUTS, 'deny', 'defaultInput')
   const budget = readBudget(provided.budget)
 
-  const displayScope = provided.displayScope === undefined ? 'any' : provided.displayScope
+  // Display capture is deny-by-default: a lease must opt into `any` or name
+  // the display id (`primary`) before displaySnapshot will capture.
+  const displayScope = provided.displayScope === undefined ? 'none' : provided.displayScope
   if (typeof displayScope !== 'string' || !displayScope.trim()) {
     bad('displayScope must be a non-empty string')
   }

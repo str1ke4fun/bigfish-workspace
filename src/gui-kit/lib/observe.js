@@ -6,8 +6,9 @@
  *     policy before this module touches `get_window_state`;
  *   - `redactElements` decides how much of the tree may leave the process.
  *
- * Detail levels (spec §6.2):
- *   - `full`      — names/values verbatim; screenshot only on `screenshot:true`
+ * Detail levels (spec §6.2, matching host-CUA v1):
+ *   - `full`      — names/values verbatim plus a screenshot; `screenshot:false`
+ *                   is an explicit opt-out
  *   - `structure` — control-role names kept, every other name/value `[text:N]`;
  *                   never carries a screenshot
  *   - `image`     — screenshot only, no accessibility tree
@@ -16,11 +17,6 @@
  * Screenshots never cross the boundary as bytes: they are written through the
  * media store and only `{ path, width, height }` is returned.
  */
-
-import { mkdir, readFile, unlink } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { tmpdir } from 'node:os'
-import { randomBytes } from 'node:crypto'
 
 import { GuiError } from './errors.js'
 import { DETAILS, resolveDetail } from './policy.js'
@@ -32,10 +28,27 @@ const DEFAULT_MAX_IMAGE_DIMENSION = 1280
 const HIDDEN_TITLE = '[标题已隐藏]'
 const MAX_TITLE_CHARS = 200
 
-/** Roles whose *name* is structural (a button label), not page content. */
+/**
+ * Roles whose *name* is structural (a button label), not page content.
+ * Deliberately narrow: container roles (`list`, `toolbar`, `scrollbar`) and
+ * `link` often derive their name from surrounding content, so their names are
+ * redacted like body text.
+ */
 const CONTROL_ROLES = new Set([
-  'button', 'tab', 'menuitem', 'checkbox', 'radio', 'link', 'toolbar', 'list', 'scrollbar',
+  'button', 'tab', 'menuitem', 'checkbox', 'radio',
 ])
+
+/** Fields a `structure` row may keep besides its redacted name/value. */
+const SAFE_ELEMENT_FIELDS = [
+  'ref', 'role', 'frame', 'actions', 'parent_index', 'enabled', 'focused', 'password',
+]
+
+/** Keys that identify the payload block wanted from an MCP tool result. */
+const STATE_KEYS = [
+  'elements', 'snapshot_id', 'snapshotId', 'capture_id', 'captureId',
+  'display', 'width', 'height', 'screenshot_width', 'screenshot_height',
+  'screenshot', 'image', 'error_code', 'errorCode', 'code', 'error',
+]
 
 function asString(value) {
   if (typeof value === 'string') return value
@@ -84,7 +97,8 @@ export function normalizeElements(raw, source = 'uia') {
     const element = {
       ref,
       role: asString(item.role).trim(),
-      name: asString(item.name ?? item.label),
+      // `||`: an empty `name` must not hide a usable `label`.
+      name: asString(item.name || item.label),
       value: asString(item.value),
       actions,
       frame: item.frame ?? null,
@@ -108,6 +122,10 @@ export function normalizeElements(raw, source = 'uia') {
  * snapshot can be redacted again for a different caller. Reused by web
  * snapshots, whose elements share the same `{ ref, role, name, value }` shape.
  *
+ * `structure` rows are allowlisted: unknown fields (`text`, `href`,
+ * `placeholder`, …) are dropped so a web snapshot cannot smuggle content
+ * through a field this module does not understand.
+ *
  * @param {object[] | null | undefined} elements
  * @param {'full' | 'structure' | 'image' | 'none' | string} [detail]
  * @returns {object[]}
@@ -121,13 +139,21 @@ export function redactElements(elements, detail = 'structure') {
   const out = []
   for (const element of elements) {
     if (!element || typeof element !== 'object') continue
-    const row = { ...element }
-    if (Array.isArray(element.actions)) row.actions = [...element.actions]
+
     if (level === 'full') {
+      const row = { ...element }
+      if (Array.isArray(element.actions)) row.actions = [...element.actions]
       out.push(row)
       continue
     }
-    row.name = isControlRole(element.role) ? asString(element.name) : redactText(element.name)
+
+    const row = {}
+    for (const key of SAFE_ELEMENT_FIELDS) {
+      if (element[key] !== undefined) row[key] = element[key]
+    }
+    if (Array.isArray(row.actions)) row.actions = [...row.actions]
+    const role = asString(element.role)
+    row.name = isControlRole(role) ? asString(element.name) : redactText(element.name)
     row.value = redactText(element.value)
     out.push(row)
   }
@@ -150,24 +176,103 @@ function parsedTextBlocks(result) {
   return parsed
 }
 
-/** Pull the structured payload out of an MCP tool result. */
+/** A candidate only counts if it looks like the payload we asked for. */
+function stateCandidate(value) {
+  if (Array.isArray(value)) return { elements: value }
+  if (!value || typeof value !== 'object') return null
+  for (const key of STATE_KEYS) {
+    if (value[key] !== undefined) return value
+  }
+  return null
+}
+
+/**
+ * Pull the structured payload out of an MCP tool result. Prefer the block that
+ * actually carries `elements`/`snapshot_id` (or display/error fields) rather
+ * than whichever text block happens to come first.
+ */
 function stateOf(result) {
   if (!result || typeof result !== 'object') return {}
-  const structured = result.structuredContent
-  if (Array.isArray(structured)) return { elements: structured }
-  if (structured && typeof structured === 'object') return structured
+
+  const fromStructured = stateCandidate(result.structuredContent)
+  if (fromStructured) return fromStructured
+
   for (const value of parsedTextBlocks(result)) {
-    if (Array.isArray(value)) return { elements: value }
-    return value
+    const candidate = stateCandidate(value)
+    if (candidate) return candidate
+  }
+
+  return stateCandidate(result) ?? {}
+}
+
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase()
+  }
+  return ''
+}
+
+function errorCodeOf(result) {
+  const state = stateOf(result)
+  const code = firstString(
+    state.errorCode,
+    state.error_code,
+    state.code,
+    state.error,
+    state.error?.code,
+    state.error?.errorCode,
+    state.error?.error_code,
+  )
+  if (code) return code
+
+  const content = Array.isArray(result?.content) ? result.content : []
+  for (const block of content) {
+    if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    const text = block.text.trim().toLowerCase()
+    if (text) return text
+  }
+  return ''
+}
+
+/**
+ * Translate a driver `isError` result into a coded error. The driver's own
+ * vocabulary is matched first; unknown failures stay `CAPTURE_INVALID` rather
+ * than falsely claiming the target is gone (and display capture never does).
+ */
+function driverErrorOf(result, { surface = 'window' } = {}) {
+  const code = errorCodeOf(result)
+  const message = `driver ${surface} capture failed${code ? `: ${code}` : ''}`
+
+  if (/background_unavailable/.test(code)) {
+    return new GuiError('BACKGROUND_UNAVAILABLE', message)
+  }
+  if (/(driver_exit|driver_not_connected|driver_not_found|transport|econnreset|econnrefused|epipe|timeout|socket|closed)/.test(code)) {
+    return new GuiError('DRIVER_EXIT', message, { retryable: true })
+  }
+  if (/(bad_args|invalid_argument|invalid_args|invalid_request|malformed|missing_argument)/.test(code)) {
+    return new GuiError('BAD_ARGS', message)
   }
   if (
-    Array.isArray(result.elements)
-    || result.snapshot_id !== undefined
-    || result.snapshotId !== undefined
+    surface === 'window'
+    && /(target_gone|window_not_found|no_such_window|window_gone|not_found)/.test(code)
   ) {
-    return result
+    return new GuiError('TARGET_GONE', message)
   }
-  return {}
+  return new GuiError('CAPTURE_INVALID', message)
+}
+
+/** Call the driver, turning a raw transport failure into `DRIVER_EXIT`. */
+async function callDriver(driver, tool, args) {
+  try {
+    return await driver.call(tool, args)
+  } catch (err) {
+    if (err instanceof GuiError) throw err
+    throw new GuiError(
+      'DRIVER_EXIT',
+      `driver ${tool} failed: ${asString(err?.message ?? err)}`,
+      { retryable: true, cause: err },
+    )
+  }
 }
 
 function decodeBase64(data) {
@@ -202,7 +307,16 @@ function pngSize(buffer) {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
 }
 
+/**
+ * Dimensions of the *saved* image. The PNG header wins because a driver may
+ * report native display pixels while `max_image_dimension` downscaled the
+ * captured frame; callers using `captureId` coordinates must use the actual
+ * image pixels. Non-PNG buffers fall back to the driver's structured fields.
+ */
 function imageDimensions(state, buffer) {
+  const png = pngSize(buffer)
+  if (png) return png
+
   const pairs = [
     [state.screenshot_width, state.screenshot_height],
     [state.width, state.height],
@@ -214,7 +328,7 @@ function imageDimensions(state, buffer) {
     const height = toInt(rawHeight)
     if (width > 0 && height > 0) return { width, height }
   }
-  return pngSize(buffer) ?? { width: 0, height: 0 }
+  return { width: 0, height: 0 }
 }
 
 function safeTitle(title, detail) {
@@ -240,6 +354,16 @@ function normalizeMaxDimension(value) {
   return Math.floor(num)
 }
 
+function displayScopeOf(lease) {
+  return asString(lease?.displayScope).trim().toLowerCase() || 'none'
+}
+
+/** `any` allows every display; otherwise the scope must name this display id. */
+function displayAllowed(lease, id) {
+  const scope = displayScopeOf(lease)
+  return scope === 'any' || scope === id.trim().toLowerCase()
+}
+
 /**
  * Observe one window. Target validation and allow/deny run first through
  * `findWindowTarget`; the driver is only asked for content after that.
@@ -249,8 +373,9 @@ function normalizeMaxDimension(value) {
  * @param {object} options.lease Verified lease (pass directly; never clone).
  * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
  * @param {'full'|'structure'|'image'|'none'} [options.detail] Defaults to the lease's per-app detail.
- * @param {boolean} [options.screenshot] Screenshot for `full`; `image` always captures.
+ * @param {boolean} [options.screenshot] `full` captures by default; `false` opts out. `image` always captures.
  * @param {number} [options.maxElements]
+ * @param {number} [options.maxDimension] Screenshot downscale limit (default 1280).
  * @param {string} [options.query] Forwarded to the driver's tree query.
  * @param {string} [options.since] Forwarded for `observe.diff`.
  * @param {{ saveImage(buffer: Buffer, options?: object): Promise<{ path: string }> }} [options.media]
@@ -261,8 +386,9 @@ export async function snapshot({
   lease,
   target,
   detail,
-  screenshot = false,
+  screenshot,
   maxElements,
+  maxDimension,
   query,
   since,
   media,
@@ -299,7 +425,9 @@ export async function snapshot({
   if (level === 'none') return snap
 
   const wantedTree = level !== 'image'
-  const wantedImage = level === 'image' || (level === 'full' && screenshot === true)
+  // v1 `full` = tree + screenshot. `screenshot:false` is the explicit opt-out;
+  // `structure`/`none` can never opt into an image.
+  const wantedImage = level === 'image' || (level === 'full' && screenshot !== false)
   if (wantedImage && (!media || typeof media.saveImage !== 'function')) {
     throw new GuiError('BAD_ARGS', 'snapshot with a screenshot requires media.saveImage')
   }
@@ -312,6 +440,7 @@ export async function snapshot({
     max_elements: normalizeMaxElements(maxElements),
   }
   if (wantedTree) args.tree_format = 'elements'
+  if (wantedImage) args.max_image_dimension = normalizeMaxDimension(maxDimension)
   if (query !== undefined && query !== null && asString(query) !== '') {
     args.query = asString(query)
   }
@@ -319,10 +448,8 @@ export async function snapshot({
     args.since = asString(since)
   }
 
-  const result = await driver.call('get_window_state', args)
-  if (result?.isError) {
-    throw new GuiError('TARGET_GONE', 'window state is unavailable')
-  }
+  const result = await callDriver(driver, 'get_window_state', args)
+  if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
   const state = stateOf(result)
 
   if (wantedTree) {
@@ -352,33 +479,26 @@ export async function snapshot({
 }
 
 /**
- * A path under the media root for the driver to write its screenshot to. The
- * id stays relative and uses `/`, so `media.resolve` accepts it on every
- * platform and refuses nothing legitimate.
- */
-function tempScreenshotPath(media) {
-  const name = `display-${randomBytes(6).toString('hex')}.png`
-  if (media && typeof media.resolve === 'function') {
-    return media.resolve(`.gui-kit-tmp/${name}`)
-  }
-  return join(tmpdir(), `gui-kit-${name}`)
-}
-
-/**
- * Capture the primary display. `get_desktop_state` writes the frame to a
- * temporary file under the media root; this reads it, stores it through media
- * and returns only the path plus dimensions.
+ * Capture the primary display.
+ *
+ * `get_desktop_state` is asked for an inline image (no `screenshot_out_file`):
+ * in the WSL→Windows topology a Linux media path is not writable by the
+ * driver. The image block is decoded, stored through media and returned as a
+ * path plus the saved image's actual pixel dimensions.
+ *
+ * `displayScope` is the lease-side gate for screen capture: `any` or the
+ * matching display id (`primary`) is required; `none` (the lease default)
+ * denies with `MODE_DENIED`.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} [options.lease]
- * @param {{ saveImage(buffer: Buffer, options?: object): Promise<{ path: string }>,
- *   resolve(id: string): string }} options.media
+ * @param {{ saveImage(buffer: Buffer, options?: object): Promise<{ path: string }> }} options.media
  * @param {number} [options.maxDimension]
  * @returns {Promise<{ display: string, width: number, height: number,
  *   image: { path: string, width: number, height: number } }>}
  */
-export async function displaySnapshot({ driver, media, maxDimension } = {}) {
+export async function displaySnapshot({ driver, lease, media, maxDimension } = {}) {
   if (!driver || typeof driver.call !== 'function') {
     throw new GuiError('BAD_ARGS', 'displaySnapshot requires a driver')
   }
@@ -386,46 +506,32 @@ export async function displaySnapshot({ driver, media, maxDimension } = {}) {
     throw new GuiError('BAD_ARGS', 'displaySnapshot requires media.saveImage')
   }
 
-  const limit = normalizeMaxDimension(maxDimension)
-  const tempPath = tempScreenshotPath(media)
-  // Keep the transient frame private even before it reaches the media store.
-  await mkdir(dirname(tempPath), { recursive: true, mode: 0o700 })
-
-  try {
-    const result = await driver.call('get_desktop_state', {
-      screenshot_out_file: tempPath,
-      max_image_dimension: limit,
-    })
-    if (result?.isError) {
-      throw new GuiError('TARGET_GONE', 'display state is unavailable')
-    }
-    const state = stateOf(result)
-
-    let buffer = null
-    try {
-      buffer = await readFile(tempPath)
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err
-    }
-    if (!buffer || buffer.length === 0) {
-      buffer = imageBufferOf(result, state)
-    }
-    if (!buffer || buffer.length === 0) {
-      throw new GuiError('CAPTURE_INVALID', 'driver returned no display screenshot')
-    }
-
-    const saved = await media.saveImage(buffer, { prefix: 'display', ext: 'png' })
-    if (!saved || typeof saved.path !== 'string' || !saved.path) {
-      throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
-    }
-    const { width, height } = imageDimensions(state, buffer)
-    const display = asString(state.display) || 'primary'
-    return { display, width, height, image: { path: saved.path, width, height } }
-  } finally {
-    try {
-      await unlink(tempPath)
-    } catch {
-      // The driver may have failed before writing; nothing to clean up.
-    }
+  const requested = 'primary'
+  if (!displayAllowed(lease, requested)) {
+    throw new GuiError('MODE_DENIED', 'lease does not allow display capture')
   }
+
+  const limit = normalizeMaxDimension(maxDimension)
+  const result = await callDriver(driver, 'get_desktop_state', {
+    max_image_dimension: limit,
+  })
+  if (result?.isError) throw driverErrorOf(result, { surface: 'display' })
+
+  const state = stateOf(result)
+  const display = asString(state.display) || requested
+  if (!displayAllowed(lease, display)) {
+    throw new GuiError('MODE_DENIED', `lease does not allow display: ${display}`)
+  }
+
+  const buffer = imageBufferOf(result, state)
+  if (!buffer) {
+    throw new GuiError('CAPTURE_INVALID', 'driver returned no display screenshot')
+  }
+
+  const saved = await media.saveImage(buffer, { prefix: 'display', ext: 'png' })
+  if (!saved || typeof saved.path !== 'string' || !saved.path) {
+    throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
+  }
+  const { width, height } = imageDimensions(state, buffer)
+  return { display, width, height, image: { path: saved.path, width, height } }
 }

@@ -68,7 +68,8 @@ test('create fills the spec defaults and keeps the secret out of every public vi
     maxActionsPer10s: 8,
     maxTypedChars: 5000,
   })
-  assert.equal(lease.displayScope, 'any')
+  // Display capture is deny-by-default; consumers must opt in.
+  assert.equal(lease.displayScope, 'none')
   assert.equal(lease.presence, false)
   assert.equal(lease.createdAt, 1000)
   assert.equal(lease.expiresAt, 901000)
