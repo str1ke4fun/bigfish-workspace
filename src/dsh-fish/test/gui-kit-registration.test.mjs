@@ -148,17 +148,47 @@ test('hostCua defaults keep the embedded backend and a loopback gui-kit URL', ()
   assert.equal(DEFAULTS.hostCua.backend, 'embedded')
 })
 
-test('hostCua gui-kit backend, URL, token and tokenFile are normalized', () => {
+test('hostCua gui-kit backend, URL and tokenFile are normalized; inline token is redacted', () => {
   const cfg = normalizeConfig({
     hostCua: {
       backend: 'gui-kit',
-      guiKit: { url: '  http://127.0.0.1:9000  ', token: ' inline ', tokenFile: ' /tmp/token ' },
+      guiKit: { url: '  http://127.0.0.1:9000  ', token: ' inline-secret ', tokenFile: ' /tmp/token ' },
     },
   })
   assert.equal(cfg.hostCua.backend, 'gui-kit')
   assert.equal(cfg.hostCua.guiKit.url, 'http://127.0.0.1:9000')
-  assert.equal(cfg.hostCua.guiKit.token, 'inline')
+  // Config reads must never echo a secret back.
+  assert.equal(cfg.hostCua.guiKit.token, '')
   assert.equal(cfg.hostCua.guiKit.tokenFile, '/tmp/token')
+})
+
+test('an inline guiKit.token is ignored; env and tokenFile still work', async (t) => {
+  const root = rootFor(t)
+  const savedToken = process.env.GUI_KIT_TOKEN
+  delete process.env.GUI_KIT_TOKEN
+  t.after(() => {
+    if (savedToken === undefined) delete process.env.GUI_KIT_TOKEN
+    else process.env.GUI_KIT_TOKEN = savedToken
+  })
+
+  let clientOptions = null
+  const fake = fakeClient()
+  const hc = createHostCua({
+    root,
+    config: {
+      hostCua: {
+        backend: 'gui-kit',
+        guiKit: { url: DEFAULTS.hostCua.guiKit.url, token: 'inline-secret' },
+      },
+    },
+    createGuiKitClient: (options) => {
+      clientOptions = options
+      return fake
+    },
+  })
+
+  await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+  assert.equal(clientOptions?.token, '', 'an inline config token is never used')
 })
 
 test('an unknown persisted backend falls back to embedded instead of breaking reads', () => {

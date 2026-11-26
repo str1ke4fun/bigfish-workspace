@@ -244,7 +244,9 @@ export const DEFAULTS = {
     backend: 'embedded',
     guiKit: {
       url: DEFAULT_GUI_KIT_URL,
-      // 控制 token 优先取 token，再取 tokenFile，最后回落到 ~/.gui-kit/token。
+      // 控制 token 不再接受写进配置（配置会被原样读出/展示）。只保留
+      // tokenFile 和环境变量 GUI_KIT_TOKEN；`token` 键仅为旧配置兼容保留，
+      // 读取时永远抹成空串。
       token: '',
       tokenFile: '',
     },
@@ -506,7 +508,10 @@ export function normalizeConfig(raw = {}) {
   cfg.hostCua.guiKit.url = typeof cfg.hostCua.guiKit.url === 'string' && cfg.hostCua.guiKit.url.trim()
     ? cfg.hostCua.guiKit.url.trim()
     : DEFAULTS.hostCua.guiKit.url
-  cfg.hostCua.guiKit.token = String(cfg.hostCua.guiKit.token ?? '').trim()
+  // Never surface an inline control token: config reads (and the workbench
+  // `/config` surface) must not echo a secret. Existing files that still carry
+  // one are normalized to empty on read and therefore rewritten clean.
+  cfg.hostCua.guiKit.token = ''
   cfg.hostCua.guiKit.tokenFile = String(cfg.hostCua.guiKit.tokenFile ?? '').trim()
   cfg.hostCua.exe = String(cfg.hostCua.exe ?? '').trim()
   cfg.hostCua.apps = dedupe(cfg.hostCua.apps)

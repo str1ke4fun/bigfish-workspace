@@ -121,7 +121,8 @@ export function createHostCua({
     guiKitSettings.url ?? cfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? DEFAULT_GUI_KIT_URL,
   ).trim()
   // 控制 token 只在 gui-kit 后端真正用到时才读盘，避免 embedded 模式也去碰用户主目录。
-  // 优先级：显式 token → 显式 tokenFile → ~/.gui-kit/token（gui-kit 自己创建的）。
+  // 优先级：环境变量 GUI_KIT_TOKEN → 显式 tokenFile → ~/.gui-kit/token。
+  // 配置里的内联 `token` 不再支持：配置会被原样读出/展示，不能当秘密存放。
   let tokenFileWarned = false
   function readTokenFile(file) {
     const path = String(file ?? '').trim()
@@ -140,10 +141,8 @@ export function createHostCua({
     }
   }
   function guiKitToken() {
-    const explicit = String(
-      guiKitSettings.token ?? cfg.guiKitToken ?? process.env.GUI_KIT_TOKEN ?? '',
-    ).trim()
-    if (explicit) return explicit
+    const fromEnv = String(process.env.GUI_KIT_TOKEN ?? '').trim()
+    if (fromEnv) return fromEnv
     return readTokenFile(guiKitSettings.tokenFile)
       || readTokenFile(join(homedir(), '.gui-kit', 'token'))
   }
