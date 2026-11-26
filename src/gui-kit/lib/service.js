@@ -27,6 +27,7 @@ import { createClaims } from './claims.js'
 import { createPaths, loadConfig, resolveDriverExe } from './config.js'
 import { createDriver } from './driver.js'
 import { GuiError } from './errors.js'
+import { createFrames } from './frames.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
@@ -64,9 +65,12 @@ function targetSummary(target) {
  *   config?: object,
  *   now?: () => number,
  *   driverFactory?: (options: { exe: string, onExit?: Function }) => object,
+ *   framesFactory?: (options: { driver: object, media: object, now: () => number }) => object,
  *   log?: (message: string) => void,
  * }} [options]
  *   `driverFactory` defaults to `createDriver` and receives `{ exe, onExit }`.
+ *   `framesFactory` defaults to `createFrames`; the service keeps the instance
+ *   so lease end can stop its streams and driver teardown can dispose it.
  * @returns {{
  *   start(): Promise<object>,
  *   call(name: string, args: object, secret: string): Promise<unknown>,
@@ -85,10 +89,12 @@ export function createService({
   config,
   now = Date.now,
   driverFactory = createDriver,
+  framesFactory = createFrames,
   log = () => {},
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('service now must be a function')
   if (typeof driverFactory !== 'function') throw new TypeError('driverFactory must be a function')
+  if (typeof framesFactory !== 'function') throw new TypeError('framesFactory must be a function')
   if (typeof log !== 'function') throw new TypeError('service log must be a function')
 
   const settings = config === undefined ? loadConfig(root) : cloneConfig(config)
@@ -109,6 +115,7 @@ export function createService({
 
   let driver = null
   let capabilities = null
+  let frames = null
   let starting = null
   let driverExe = resolveDriverExe({ config: settings })
   let boundPort = null
@@ -134,7 +141,29 @@ export function createService({
     }
   }
 
-  /** A lease ended: drop its claims, workspace ownership and stop an idle driver. */
+  /** Stop every frame stream owned by this lease (idempotent, best effort). */
+  function stopFramesForLease(leaseId) {
+    if (!frames || typeof frames.stopAllForLease !== 'function') return
+    try {
+      frames.stopAllForLease(leaseId)
+    } catch {
+      // Frame cleanup must never break lease revocation.
+    }
+  }
+
+  /** Dispose the frame manager before its driver goes away. */
+  function disposeFrames() {
+    const current = frames
+    frames = null
+    if (!current) return
+    try {
+      current.dispose?.()
+    } catch {
+      // Disposal is best effort; the driver is being torn down anyway.
+    }
+  }
+
+  /** A lease ended: drop its claims, ownership, frames and stop an idle driver. */
   function onLeaseEnd(lease) {
     try {
       claims.releaseAll(lease.id)
@@ -151,6 +180,7 @@ export function createService({
     } catch {
       // Recording cleanup is best effort; it must never break revocation.
     }
+    stopFramesForLease(lease.id)
     maybeStopDriver()
   }
 
@@ -167,6 +197,7 @@ export function createService({
     const stopping = driver
     driver = null
     capabilities = null
+    disposeFrames()
     try {
       stopping.dispose()
     } catch {
@@ -192,6 +223,7 @@ export function createService({
     const current = driver
     driver = null
     capabilities = null
+    disposeFrames()
     if (current) {
       try {
         current.dispose()
@@ -216,11 +248,13 @@ export function createService({
    */
   async function startDriver() {
     // A disconnected handle is dead weight (normal stop or setDriver); make
-    // sure it is disposed before its replacement is created.
+    // sure it and its frame streams are disposed before its replacement is
+    // created.
     if (driver) {
       const stale = driver
       driver = null
       capabilities = null
+      disposeFrames()
       try {
         stale.dispose()
       } catch {
@@ -300,7 +334,20 @@ export function createService({
     }
 
     driver = created
-    capabilities = createCapabilities({ driver, media, leases, claims, now, audit })
+    try {
+      frames = framesFactory({ driver: created, media, now })
+    } catch (error) {
+      driver = null
+      try {
+        created.dispose?.()
+      } catch {
+        // Ignore.
+      }
+      throw new GuiError('INTERNAL', `frames factory failed: ${messageOf(error)}`, {
+        cause: error,
+      })
+    }
+    capabilities = createCapabilities({ driver, media, leases, claims, now, audit, frames })
     return driver
   }
 
@@ -498,6 +545,9 @@ export function createService({
     } catch {
       // Never break the control call.
     }
+    // The revoke hook above stops frames too. This covers an already-ended
+    // lease whose hook did not run (idempotent either way).
+    if (!revoked) stopFramesForLease(id)
     maybeStopDriver()
     return revoked
   }
@@ -522,6 +572,7 @@ export function createService({
       const stale = driver
       driver = null
       capabilities = null
+      disposeFrames()
       try {
         stale.dispose()
       } catch {
@@ -549,6 +600,7 @@ export function createService({
       driver: driver ? driver.status() : null,
       leases: { active: leaseStatus.active, total: leaseStatus.total },
       claims: claims.list().length,
+      frames: frames && typeof frames.list === 'function' ? frames.list().length : 0,
     }
   }
 
@@ -566,6 +618,7 @@ export function createService({
     }
     driver = null
     capabilities = null
+    disposeFrames()
     if (current) {
       try {
         current.dispose()

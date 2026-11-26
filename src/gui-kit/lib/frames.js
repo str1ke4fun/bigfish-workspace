@@ -15,7 +15,10 @@
  *     and every capture re-resolves nothing on its own — the stream is bound to
  *     the target identity it was started with;
  *   - a failed capture is recorded as `lastError` and never tears the interval
- *     down, so a transient driver failure does not end the stream.
+ *     down, so a transient driver failure does not end the stream;
+ *   - every stream records its owning lease so the service can stop that
+ *     lease's streams on revoke/expiry, and `dispose` stops everything before
+ *     the driver goes away.
  */
 
 import { randomBytes } from 'node:crypto'
@@ -27,14 +30,6 @@ const DEFAULT_FPS = 1
 const ALLOWED_FPS = new Set([1, 2])
 const RING_SIZE = 20
 const DEFAULT_MAX_DIMENSION = 1280
-
-/**
- * Test-only inspection hook (never part of the wire contract). Returns a
- * snapshot of one stream's ring buffer so retention can be asserted without
- * widening the public API.
- * @internal
- */
-export const INSPECT_FRAMES = Symbol('gui-kit.frames.inspect')
 
 function newFramesId() {
   return `fr_${randomBytes(8).toString('hex')}`
@@ -176,9 +171,12 @@ function framesIdOf(value) {
  *   clearInterval?: (id: unknown) => void,
  * }} deps
  * @returns {{
- *   start(options: { target: object, fps?: 1|2, maxDimension?: number }): { framesId: string },
+ *   start(options: { target: object, fps?: 1|2, maxDimension?: number,
+ *     leaseId?: string }): { framesId: string },
  *   next(options: { framesId: string, sinceSeq?: number }): Promise<object>,
  *   stop(framesId: string | { framesId: string }): { ok: true, stopped: boolean },
+ *   stopAllForLease(leaseId: string): { ok: true, stopped: number },
+ *   list(): object[],
  *   dispose(): void,
  * }}
  */
@@ -254,7 +252,7 @@ export function createFrames({
     }
   }
 
-  function start({ target, fps, maxDimension } = {}) {
+  function start({ target, fps, maxDimension, leaseId } = {}) {
     if (!driver || typeof driver.call !== 'function') {
       throw new GuiError('BAD_ARGS', 'frames.start requires a driver')
     }
@@ -274,6 +272,7 @@ export function createFrames({
     const stream = {
       id: framesId,
       target: { kind: 'window', pid: target.pid, windowId: target.windowId },
+      leaseId: leaseId === undefined || leaseId === null ? null : String(leaseId),
       fps: intervalFps,
       maxDimension: limit,
       seq: 0,
@@ -324,31 +323,50 @@ export function createFrames({
     return { ok: true, stopped: true }
   }
 
+  /**
+   * Stop every stream owned by one lease. Idempotent: an unknown/absent lease
+   * id and a repeated call are no-ops. Called by the service on revoke/expiry
+   * so a stream can never outlive the authorization that started it.
+   */
+  function stopAllForLease(leaseId) {
+    if (leaseId === undefined || leaseId === null) return { ok: true, stopped: 0 }
+    const owner = String(leaseId)
+    let stopped = 0
+    for (const [framesId, stream] of streams) {
+      if (stream.leaseId !== owner) continue
+      stopStream(stream)
+      streams.delete(framesId)
+      stopped += 1
+    }
+    return { ok: true, stopped }
+  }
+
   function dispose() {
     for (const stream of streams.values()) stopStream(stream)
     streams.clear()
   }
 
-  function inspect(value) {
-    const stream = streams.get(framesIdOf(value))
-    if (!stream) return null
-    return {
-      seq: stream.seq,
+  /**
+   * Content-free view of the live streams (diagnostics and tests): no image
+   * bytes, only ids, ownership, ring bounds and the last error code.
+   */
+  function list() {
+    return [...streams.values()].map((stream) => ({
+      framesId: stream.id,
+      leaseId: stream.leaseId,
+      target: { ...stream.target },
       fps: stream.fps,
       maxDimension: stream.maxDimension,
-      stopped: stream.stopped,
+      seq: stream.seq,
+      buffered: stream.frames.length,
+      oldestSeq: stream.frames.length > 0 ? stream.frames[0].seq : null,
+      latestSeq: stream.frames.length > 0 ? stream.frames[stream.frames.length - 1].seq : null,
       pending: Boolean(stream.pending),
-      lastError: stream.lastError,
-      frames: stream.frames.map(frameCopy),
-    }
+      lastError: stream.lastError
+        ? { code: stream.lastError.code ?? 'CAPTURE_INVALID', message: stream.lastError.message }
+        : null,
+    }))
   }
 
-  const api = { start, next, stop, dispose }
-  Object.defineProperty(api, INSPECT_FRAMES, {
-    value: inspect,
-    enumerable: false,
-    configurable: false,
-    writable: false,
-  })
-  return api
+  return { start, next, stop, stopAllForLease, list, dispose }
 }

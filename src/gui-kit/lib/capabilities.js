@@ -148,7 +148,11 @@ function aliasArg(args, camel, snake) {
  *   claims?: object,
  *   now?: () => number,
  *   audit?: { write(entry: object): Promise<void> | void },
+ *   frames?: object,
  * }} deps
+ *   `frames` is owned by the service so it can stop streams on lease end and
+ *   dispose them with the driver. Standalone callers get a module-local
+ *   instance.
  * @returns {Map<string, (args: object, lease: object) => Promise<unknown>>}
  */
 export function createCapabilities({
@@ -158,9 +162,10 @@ export function createCapabilities({
   claims,
   now = Date.now,
   audit,
+  frames,
 } = {}) {
   const map = new Map()
-  const frames = createFrames({ driver, media, now })
+  const frameStreams = frames ?? createFrames({ driver, media, now })
 
   map.set('targets.list', async (args = {}, lease) => listWindowTargets(driver, {
     allow: lease?.apps?.allow,
@@ -385,19 +390,20 @@ export function createCapabilities({
   // refused without ever starting a timer.
   map.set('frames.start', async (args = {}, lease) => {
     await findWindowTarget(driver, args.target, lease?.apps)
-    return frames.start({
+    return frameStreams.start({
       target: args.target,
       fps: args.fps,
       maxDimension: args.maxDimension,
+      leaseId: lease?.id,
     })
   })
 
-  map.set('frames.next', async (args = {}) => frames.next({
+  map.set('frames.next', async (args = {}) => frameStreams.next({
     framesId: args.framesId,
     sinceSeq: args.sinceSeq,
   }))
 
-  map.set('frames.stop', async (args = {}) => frames.stop(args.framesId))
+  map.set('frames.stop', async (args = {}) => frameStreams.stop(args.framesId))
 
   map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,

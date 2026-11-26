@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createFrames, INSPECT_FRAMES } from '../lib/frames.js'
+import { createFrames } from '../lib/frames.js'
 import { createCapabilities } from '../lib/capabilities.js'
 
 // `list_windows` shape from the real driver (see observe.test.mjs).
@@ -125,6 +125,11 @@ function makeFrames({ driver = fakeDriver(), media = fakeMedia(), timers = fakeT
   return { frames, driver, media, timers }
 }
 
+/** Live-stream summary from `frames.list()`, or undefined when forgotten. */
+function streamView(frames, framesId) {
+  return frames.list().find((entry) => entry.framesId === framesId)
+}
+
 test('start captures frames and next returns only new ones', async () => {
   const timers = fakeTimers()
   const driver = fakeDriver()
@@ -239,9 +244,9 @@ test('a capture error is recorded but does not stop the stream', async () => {
 
   timers.tick()
   await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'NO_NEW_FRAME')
-  const failed = frames[INSPECT_FRAMES](framesId)
+  const failed = streamView(frames, framesId)
   assert.equal(failed.lastError.code, 'CAPTURE_INVALID')
-  assert.equal(failed.frames.length, 0)
+  assert.equal(failed.buffered, 0)
   // The interval was never cleared by the failure.
   assert.equal(timers.size, 1)
 
@@ -250,7 +255,7 @@ test('a capture error is recorded but does not stop the stream', async () => {
   assert.equal(frame.seq, 1)
   assert.equal(frame.image.width, 320)
   assert.equal(frame.image.height, 200)
-  assert.equal(frames[INSPECT_FRAMES](framesId).lastError, null)
+  assert.equal(streamView(frames, framesId).lastError, null)
   frames.stop(framesId)
 })
 
@@ -263,7 +268,7 @@ test('a driver isError result is a capture error, not a frame', async () => {
 
   timers.tick()
   await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'NO_NEW_FRAME')
-  assert.equal(frames[INSPECT_FRAMES](framesId).lastError.code, 'CAPTURE_INVALID')
+  assert.equal(streamView(frames, framesId).lastError.code, 'CAPTURE_INVALID')
 
   timers.tick()
   assert.equal((await frames.next({ framesId })).seq, 1)
@@ -279,11 +284,11 @@ test('the ring buffer keeps only the last 20 frames', async () => {
     await frames.next({ framesId })
   }
 
-  const view = frames[INSPECT_FRAMES](framesId)
+  const view = streamView(frames, framesId)
   assert.equal(view.seq, 25)
-  assert.equal(view.frames.length, 20)
-  assert.equal(view.frames[0].seq, 6)
-  assert.equal(view.frames.at(-1).seq, 25)
+  assert.equal(view.buffered, 20)
+  assert.equal(view.oldestSeq, 6)
+  assert.equal(view.latestSeq, 25)
 
   // `next` still answers with the latest frame, and a newer cursor is empty.
   assert.equal((await frames.next({ framesId })).seq, 25)
@@ -340,7 +345,7 @@ test('stop clears the interval, forgets the stream and is idempotent', async () 
 
   // A stopped timer cannot capture when a stale interval somehow fires.
   timers.tick()
-  assert.equal(frames[INSPECT_FRAMES](framesId), null)
+  assert.equal(streamView(frames, framesId), undefined)
 })
 
 test('dispose stops every stream', async () => {
@@ -373,6 +378,65 @@ test('streams are independent', async () => {
   )
   assert.equal((await frames.next({ framesId: b.framesId })).seq, 2)
   frames.dispose()
+})
+
+test('start records the owning lease and stopAllForLease is scoped', async () => {
+  const { frames, timers } = makeFrames()
+  const a = frames.start({ target: TARGET, leaseId: 'lse_a' })
+  const b = frames.start({ target: TARGET, leaseId: 'lse_a' })
+  const c = frames.start({ target: TARGET, leaseId: 'lse_b' })
+  const anonymous = frames.start({ target: TARGET })
+  assert.equal(timers.size, 4)
+  assert.equal(streamView(frames, a.framesId).leaseId, 'lse_a')
+  assert.equal(streamView(frames, anonymous.framesId).leaseId, null)
+
+  assert.deepEqual(frames.stopAllForLease('lse_a'), { ok: true, stopped: 2 })
+  assert.equal(timers.size, 2)
+  assert.deepEqual(
+    frames.list().map((entry) => entry.framesId).sort(),
+    [c.framesId, anonymous.framesId].sort(),
+  )
+  // Idempotent, and an absent/undefined owner never sweeps anonymous streams.
+  assert.deepEqual(frames.stopAllForLease('lse_a'), { ok: true, stopped: 0 })
+  assert.deepEqual(frames.stopAllForLease(), { ok: true, stopped: 0 })
+  assert.deepEqual(frames.stopAllForLease(null), { ok: true, stopped: 0 })
+  assert.equal(timers.size, 2)
+  frames.dispose()
+})
+
+test('capabilities pass the calling lease id into the stream', async () => {
+  const starts = []
+  const stub = {
+    start(options) {
+      starts.push(options)
+      return { framesId: 'fr_stub' }
+    },
+    async next() { return null },
+    stop() { return { ok: true, stopped: true } },
+    stopAllForLease() { return { ok: true, stopped: 0 } },
+    list() { return [] },
+    dispose() {},
+  }
+  const map = createCapabilities({
+    driver: fakeDriver(),
+    media: fakeMedia(),
+    leases: {},
+    claims: {},
+    now: () => 1,
+    frames: stub,
+  })
+
+  const out = await map.get('frames.start')(
+    { target: TARGET, fps: 2, maxDimension: 800 },
+    MANAGED_LEASE,
+  )
+  assert.equal(out.framesId, 'fr_stub')
+  assert.deepEqual(starts, [{
+    target: TARGET,
+    fps: 2,
+    maxDimension: 800,
+    leaseId: 'lse_frames',
+  }])
 })
 
 test('capabilities register frames and check the lease before starting', async () => {

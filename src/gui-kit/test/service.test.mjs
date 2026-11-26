@@ -8,6 +8,7 @@ import { createService } from '../lib/service.js'
 import { createCapabilities } from '../lib/capabilities.js'
 import { createPaths } from '../lib/config.js'
 import { GuiError } from '../lib/errors.js'
+import { createFrames } from '../lib/frames.js'
 import { ownsTarget, releaseOwned } from '../lib/workspace.js'
 
 const WINDOW = {
@@ -25,6 +26,57 @@ const MANAGED = {
   mode: 'managed',
   apps: { allow: ['Code'] },
   input: { Code: 'allow' },
+}
+
+/** A buffer carrying a real PNG signature and IHDR dimensions. */
+function pngFixture(width = 640, height = 480) {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(13, 0)
+  const type = Buffer.from('IHDR', 'ascii')
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  return Buffer.concat([signature, length, type, header])
+}
+
+const FRAME_PNG = pngFixture(640, 480)
+
+/** Injected timer double for real frame managers in service tests. */
+function frameTimers() {
+  const intervals = new Map()
+  let nextId = 1
+  return {
+    get size() {
+      return intervals.size
+    },
+    setInterval(fn, ms) {
+      const id = nextId
+      nextId += 1
+      intervals.set(id, { fn, ms })
+      return id
+    },
+    clearInterval(id) {
+      intervals.delete(id)
+    },
+    tick() {
+      for (const timer of [...intervals.values()]) timer.fn()
+    },
+  }
+}
+
+/** Build a real frame manager over the service's driver/media, fake timers. */
+function frameManagerFactory(timers, holder) {
+  return ({ driver, media, now }) => {
+    holder.frames = createFrames({
+      driver,
+      media,
+      now,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+    })
+    return holder.frames
+  }
 }
 
 function tempRoot(t) {
@@ -80,6 +132,9 @@ function fakeDriver({
           return { structuredContent: { ok: true } }
         case 'get_window_state':
           return {
+            content: args.include_screenshot
+              ? [{ type: 'image', data: FRAME_PNG.toString('base64') }]
+              : [],
             structuredContent: {
               elements: [],
               snapshot_id: 'snap-1',
@@ -614,6 +669,139 @@ test('a child exit invalidates leases immediately through onExit', async (t) => 
     () => svc.call('targets.list', {}, secret),
     (err) => err instanceof GuiError && err.code === 'LEASE_REQUIRED',
   )
+})
+
+test('revoking a lease stops its frame streams and leaves no timer', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const timers = frameTimers()
+  const holder = {}
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => driver,
+    framesFactory: frameManagerFactory(timers, holder),
+  })
+  t.after(() => svc.dispose())
+
+  const { lease, secret } = await svc.mintLease(MANAGED)
+  const { framesId } = await svc.call('frames.start', { target: TARGET }, secret)
+  assert.equal(timers.size, 1)
+  assert.equal(svc.status().frames, 1)
+
+  timers.tick()
+  assert.equal((await svc.call('frames.next', { framesId }, secret)).seq, 1)
+  const captures = driver.calls.filter((call) => call.tool === 'get_window_state').length
+  assert.equal(captures, 1)
+
+  svc.revokeLease(lease.id)
+  assert.equal(timers.size, 0, 'revoke must clear the lease\'s interval')
+  assert.equal(holder.frames.list().length, 0)
+  assert.equal(svc.status().frames, 0)
+
+  // The lease is gone and the stream is forgotten: no further capture.
+  await assert.rejects(
+    () => svc.call('frames.next', { framesId }, secret),
+    (err) => err.code === 'LEASE_REQUIRED',
+  )
+  timers.tick()
+  assert.equal(
+    driver.calls.filter((call) => call.tool === 'get_window_state').length,
+    captures,
+  )
+})
+
+test('lease expiry stops frame streams', async (t) => {
+  const root = tempRoot(t)
+  let clock = 1000
+  const driver = fakeDriver()
+  const timers = frameTimers()
+  const holder = {}
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    now: () => clock,
+    driverFactory: () => driver,
+    framesFactory: frameManagerFactory(timers, holder),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease({ ...MANAGED, ttlMs: 1000 })
+  await svc.call('frames.start', { target: TARGET }, secret)
+  assert.equal(timers.size, 1)
+
+  clock += 1001
+  svc.status()
+  assert.equal(timers.size, 0)
+  assert.equal(holder.frames.list().length, 0)
+  assert.equal(svc.status().frames, 0)
+  timers.tick()
+  assert.equal(driver.calls.filter((call) => call.tool === 'get_window_state').length, 0)
+})
+
+test('a driver failure disposes frame streams before the driver goes away', async (t) => {
+  const root = tempRoot(t)
+  let failList = false
+  const driver = fakeDriver({ failCall: () => failList })
+  const timers = frameTimers()
+  const holder = {}
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => driver,
+    framesFactory: frameManagerFactory(timers, holder),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  await svc.call('frames.start', { target: TARGET }, secret)
+  assert.equal(timers.size, 1)
+  const captures = driver.calls.filter((call) => call.tool === 'get_window_state').length
+
+  failList = true
+  await assert.rejects(
+    () => svc.call('targets.list', {}, secret),
+    (err) => err.code === 'DRIVER_EXIT',
+  )
+  assert.equal(timers.size, 0)
+  assert.equal(holder.frames.list().length, 0)
+  assert.equal(svc.status().frames, 0)
+  timers.tick()
+  assert.equal(
+    driver.calls.filter((call) => call.tool === 'get_window_state').length,
+    captures,
+  )
+})
+
+test('setDriver and service dispose clear frame streams', async (t) => {
+  const root = tempRoot(t)
+  const timers = frameTimers()
+  const holder = {}
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+    framesFactory: frameManagerFactory(timers, holder),
+  })
+  const { secret } = await svc.mintLease(MANAGED)
+  await svc.call('frames.start', { target: TARGET }, secret)
+  assert.equal(timers.size, 1)
+  const first = holder.frames
+
+  svc.setDriver('C:\\new\\cua-driver.exe')
+  assert.equal(timers.size, 0)
+  assert.equal(first.list().length, 0)
+  await assert.rejects(() => first.next({ framesId: 'fr_gone' }), (e) => e.code === 'WATCH_NOT_FOUND')
+
+  // A second driver instance owns a fresh manager; service dispose clears it.
+  const second = await svc.mintLease(MANAGED)
+  await svc.call('frames.start', { target: TARGET }, second.secret)
+  assert.equal(timers.size, 1)
+  svc.dispose()
+  assert.equal(timers.size, 0)
+  assert.equal(holder.frames.list().length, 0)
+  assert.equal(svc.status().frames, 0)
+  timers.tick()
 })
 
 test('every call writes one content-free audit entry', async (t) => {
