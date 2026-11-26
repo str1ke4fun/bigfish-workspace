@@ -1,0 +1,32 @@
+{
+  "name": "gui-kit",
+  "version": "0.1.0",
+  "description": "零依赖的宿主 GUI 能力服务：观察、动作、工作区与会话原语。",
+  "type": "module",
+  "exports": {
+    "./errors": "./lib/errors.js",
+    "./config": "./lib/config.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "gui",
+    "automation",
+    "mcp",
+    "cua"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {},
+  "peerDependencies": {},
+  "devDependencies": {}
+}
