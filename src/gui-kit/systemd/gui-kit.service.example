@@ -6,10 +6,13 @@
 #   sudo systemctl enable --now gui-kit.service
 #
 # The service always binds 127.0.0.1; there is no public-listener option.
-# Replace <windows-user> and <version> with the real driver install location,
-# or remove GUI_KIT_DRIVER_EXE and set driver.exe in ~/.gui-kit/config.json.
+# Replace str1k3 in User=/Group=/GUI_KIT_ROOT with the real service user, and
+# <windows-user>/<version> with the real driver install location. Alternatively
+# remove GUI_KIT_DRIVER_EXE and set driver.exe in ~/.gui-kit/config.json.
 #
-# For a per-user unit, drop User=/Group= and use `systemctl --user`.
+# For a per-user unit, drop User=/Group= and use `systemctl --user`. This is the
+# recommended form when the driver is a Windows .exe: a system-level unit often
+# lacks WSL_INTEROP and cannot launch Windows programs.
 
 [Unit]
 Description=gui-kit host GUI capability service (loopback only)
@@ -20,7 +23,9 @@ Type=simple
 User=str1k3
 Group=str1k3
 WorkingDirectory=/opt/gui-kit
-Environment=GUI_KIT_ROOT=/home/%u/.gui-kit
+# %u is the service manager's user (root for a system unit), not User= below.
+# Use the actual home directory; replace str1k3 when reusing this example.
+Environment=GUI_KIT_ROOT=/home/str1k3/.gui-kit
 Environment=GUI_KIT_DRIVER_EXE=/mnt/c/Users/<windows-user>/AppData/Local/bigfish/host-cua/<version>/cua-driver.exe
 ExecStart=/usr/bin/node /opt/gui-kit/bin/gui-kit.mjs serve --port 8791
 Restart=always

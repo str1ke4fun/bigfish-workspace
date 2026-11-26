@@ -50,7 +50,7 @@ function discriminatorSchema(name, values) {
 const TOOLS = [
   {
     name: 'gui_targets',
-    description: `List windows and displays available for GUI control. ${DATA_BOUNDARY}`,
+    description: `List windows available for GUI control. ${DATA_BOUNDARY}`,
     inputSchema: { type: 'object', properties: {}, additionalProperties: true },
     capability: 'targets.list',
   },

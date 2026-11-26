@@ -12,6 +12,9 @@ import { readConfig, writeConfig, paths, readJson } from './store.js'
 import { DEFAULT_HOST_APPS, DEFAULT_HOST_DENY } from './host-window.js'
 import { HOST_CUA_DETAILS, HOST_CUA_INPUTS, normalizeAppKey } from './host-cua-detail.js'
 
+/** gui-kit 控制面的唯一默认地址；host-cua.js 也复用它，避免两处漂移。 */
+export const DEFAULT_GUI_KIT_URL = 'http://127.0.0.1:8791'
+
 /** 所有可调项。加新项就在这里加，下面读配置会自动补全。 */
 export const DEFAULTS = {
   // 成长
@@ -240,7 +243,7 @@ export const DEFAULTS = {
     // 独立的 loopback 服务。默认保持 embedded，升级后行为不变，由用户显式切换。
     backend: 'embedded',
     guiKit: {
-      url: 'http://127.0.0.1:8791',
+      url: DEFAULT_GUI_KIT_URL,
       // 控制 token 优先取 token，再取 tokenFile，最后回落到 ~/.gui-kit/token。
       token: '',
       tokenFile: '',

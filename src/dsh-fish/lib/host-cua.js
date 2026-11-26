@@ -25,6 +25,7 @@ import {
 import {
   resolveDetail, resolveInput, isStableDriverPath,
 } from './host-cua-detail.js'
+import { DEFAULT_GUI_KIT_URL } from './settings.js'
 import { readJson, writeAtomic } from './store.js'
 
 export const ALLOWED_DRIVER_TOOLS = Object.freeze([
@@ -117,17 +118,24 @@ export function createHostCua({
   const budget = budgetOf(config)
   const guiKitSettings = cfg.guiKit && typeof cfg.guiKit === 'object' && !Array.isArray(cfg.guiKit) ? cfg.guiKit : {}
   const guiKitUrl = String(
-    guiKitSettings.url ?? cfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? 'http://127.0.0.1:8791',
+    guiKitSettings.url ?? cfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? DEFAULT_GUI_KIT_URL,
   ).trim()
   // 控制 token 只在 gui-kit 后端真正用到时才读盘，避免 embedded 模式也去碰用户主目录。
   // 优先级：显式 token → 显式 tokenFile → ~/.gui-kit/token（gui-kit 自己创建的）。
+  let tokenFileWarned = false
   function readTokenFile(file) {
     const path = String(file ?? '').trim()
     if (!path) return ''
     const expanded = path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path
     try {
       return readFileSync(expanded, 'utf8').trim()
-    } catch {
+    } catch (err) {
+      // 读不到 token 文件不是致命错误（服务可能还没首次启动），但静默会把
+      // 拼错的 tokenFile 路径变成难查的 CONTROL_DENIED，所以只记一次。
+      if (!tokenFileWarned) {
+        tokenFileWarned = true
+        log(`[host-cua] gui-kit token 文件读取失败（${String(err?.code ?? err?.message ?? err)}）：${path}`)
+      }
       return ''
     }
   }

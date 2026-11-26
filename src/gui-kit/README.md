@@ -191,7 +191,7 @@ MCP 壳本身不持有驱动和租约状态，只是 `client.call()` 的适配�
 
 MCP 工具是 7 个分组入口，组内用 `action`/`operation` 区分：
 
-- `gui_targets`：列窗口和显示器
+- `gui_targets`：列窗口（v1 不枚举显示器）
 - `gui_observe`：`snapshot` / `find` / `diff` / `verify` / `display`
 - `gui_act`：`click` / `type` / `key` / `scroll` / `drag` / `menu` / `set_value`
 - `gui_web`：`prepare` / `bind` / `state` / `snapshot` / `navigate` / `click` / `type` / `select` / `upload` / `download` / `dialog`
@@ -269,13 +269,14 @@ MCP 工具是 7 个分组入口，组内用 `action`/`operation` 区分：
 {"at":...,"event":"lease.create","leaseId":"lse_...","actor":"workbench","mode":"managed","ttlMs":900000}
 {"at":...,"event":"lease.revoke","leaseId":"lse_...","reason":"manual"}
 {"at":...,"event":"lease.expire","leaseId":"lse_..."}
-{"at":...,"kind":"call","name":"observe.snapshot","leaseId":"lse_...","target":"window:1234:5678","ok":true,"ms":37}
-{"at":...,"kind":"claim","key":"window:1234:5678","leaseId":"lse_...","action":"acquire"}
-{"at":...,"kind":"claim","key":"window:1234:5678","leaseId":"lse_...","action":"preempt","previousLeaseId":"lse_..."}
+{"at":...,"kind":"call","name":"observe.snapshot","leaseId":"lse_...","target":"w:1234:5678","ok":true,"ms":37}
+{"at":...,"kind":"call","name":"act.click","leaseId":"lse_...","target":"w:1234:5678","ok":false,"code":"TARGET_BUSY","ms":2}
+{"at":...,"kind":"claim","key":"w:1234:5678","leaseId":"lse_...","action":"acquire"}
+{"at":...,"kind":"claim","key":"w:1234:5678","leaseId":"lse_...","action":"preempt","previousLeaseId":"lse_..."}
 {"at":...,"kind":"download","name":"web.download","leaseId":"lse_...","files":["report.csv"]}
 ```
 
-- `call` 记录能力名、租约 id、目标摘要、成功/失败码和耗时。
+- `call` 记录能力名、租约 id、目标摘要、成功与否（失败时带 `code`，成功时没有该字段）和耗时。
 - `claim` 记录 acquire/release/preempt；抢占时带 `previousLeaseId`。
 - `download` 只记文件名，不记内容或绝对路径。
 - 工作区启动/关闭等动作会作为 `kind: "call"` 出现。
@@ -310,7 +311,8 @@ Type=simple
 User=str1k3
 Group=str1k3
 WorkingDirectory=/opt/gui-kit
-Environment=GUI_KIT_ROOT=/home/%u/.gui-kit
+# 显式写真实用户主目录；%u 是 service manager 的用户（系统级 = root），不是 User=。
+Environment=GUI_KIT_ROOT=/home/str1k3/.gui-kit
 # 驱动路径二选一：写在这里，或写进 ~/.gui-kit/config.json 的 driver.exe。
 Environment=GUI_KIT_DRIVER_EXE=/mnt/c/Users/<windows-user>/AppData/Local/bigfish/host-cua/<version>/cua-driver.exe
 ExecStart=/usr/bin/node /opt/gui-kit/bin/gui-kit.mjs serve --port 8791
@@ -323,14 +325,23 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-`ExecStart` 不带 `--host`：服务只会绑定 `127.0.0.1`。把驱动路径换成真实安装位置，并确认运行用户能通过 WSL interop 执行它：
+`ExecStart` 不带 `--host`：服务只会绑定 `127.0.0.1`。把 `GUI_KIT_ROOT` 改成真实用户主目录，把驱动路径换成真实安装位置，并确认运行用户能通过 WSL interop 执行它：
 
 ```bash
-systemctl --user status gui-kit.service
+# 系统级单元（上面的 WantedBy=multi-user.target）
+sudo systemctl status gui-kit.service
 curl -s http://127.0.0.1:8791/health
 ```
 
-如果使用系统级单元（上面的 `WantedBy=multi-user.target`），需要 root 权限安装；如果只想给当前用户跑，改用 `systemctl --user` 并把 `User=`/`Group=` 去掉。
+**WSL interop 注意：** 系统级 systemd 单元启动 Windows `.exe` 时通常没有 `WSL_INTEROP` 环境变量，可能直接拉起失败。如果驱动是 Windows 程序，优先使用当前用户的 `--user` 单元，删掉 `User=`/`Group=`，保留 `GUI_KIT_ROOT` 指向该用户的主目录，并用：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now gui-kit.service
+systemctl --user status gui-kit.service
+```
+
+安装位置：系统级单元需要 root 权限复制到 `/etc/systemd/system/`；`--user` 单元放到 `~/.config/systemd/user/`。
 
 ## 已知限制
 

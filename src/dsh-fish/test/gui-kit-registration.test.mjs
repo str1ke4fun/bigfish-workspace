@@ -79,13 +79,30 @@ test('a failed forward is logged and never rejects registration', async (t) => {
 
 test('guiKit.tokenFile supplies the control token when no inline token is set', async (t) => {
   const root = rootFor(t)
+  // Keep the assertion independent of the developer's shell environment.
+  const savedUrl = process.env.GUI_KIT_URL
+  const savedToken = process.env.GUI_KIT_TOKEN
+  delete process.env.GUI_KIT_URL
+  delete process.env.GUI_KIT_TOKEN
+  t.after(() => {
+    if (savedUrl === undefined) delete process.env.GUI_KIT_URL
+    else process.env.GUI_KIT_URL = savedUrl
+    if (savedToken === undefined) delete process.env.GUI_KIT_TOKEN
+    else process.env.GUI_KIT_TOKEN = savedToken
+  })
+
   const tokenFile = join(root, 'gui-kit-token')
   writeFileSync(tokenFile, `${'a'.repeat(64)}\n`, { mode: 0o600 })
   let clientOptions = null
   const fake = fakeClient()
   const hc = createHostCua({
     root,
-    config: { hostCua: { backend: 'gui-kit', guiKit: { tokenFile } } },
+    config: {
+      hostCua: {
+        backend: 'gui-kit',
+        guiKit: { url: DEFAULTS.hostCua.guiKit.url, token: '', tokenFile },
+      },
+    },
     createGuiKitClient: (options) => {
       clientOptions = options
       return fake
@@ -96,6 +113,30 @@ test('guiKit.tokenFile supplies the control token when no inline token is set', 
 
   assert.equal(clientOptions?.token, 'a'.repeat(64))
   assert.equal(clientOptions?.url, DEFAULTS.hostCua.guiKit.url)
+})
+
+test('a missing guiKit.tokenFile is logged once and does not break registration', async (t) => {
+  const root = rootFor(t)
+  const lines = []
+  const fake = fakeClient()
+  const hc = createHostCua({
+    root,
+    log: (line) => lines.push(line),
+    config: {
+      hostCua: {
+        backend: 'gui-kit',
+        guiKit: { tokenFile: join(root, 'does-not-exist') },
+      },
+    },
+    createGuiKitClient: () => fake,
+  })
+
+  const ok = await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+
+  assert.equal(ok, true)
+  const warnings = lines.filter((line) => /token 文件读取失败/.test(line))
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /does-not-exist/)
 })
 
 test('hostCua defaults keep the embedded backend and a loopback gui-kit URL', () => {
@@ -134,4 +175,16 @@ test('updateConfig rejects an unknown hostCua.backend with a clear error and wri
   )
   const { config } = await loadConfig(root)
   assert.equal(config.hostCua.backend, 'embedded')
+})
+
+test('updateConfig rejects invalid guiKit url/token/tokenFile values', async (t) => {
+  const root = rootFor(t)
+  await assert.rejects(() => updateConfig({ hostCua: { guiKit: { url: '' } } }, root), /hostCua\.guiKit\.url/)
+  await assert.rejects(() => updateConfig({ hostCua: { guiKit: { url: 42 } } }, root), /hostCua\.guiKit\.url/)
+  await assert.rejects(() => updateConfig({ hostCua: { guiKit: { token: 42 } } }, root), /hostCua\.guiKit\.token/)
+  await assert.rejects(() => updateConfig({ hostCua: { guiKit: { tokenFile: false } } }, root), /hostCua\.guiKit\.tokenFile/)
+  const { config } = await loadConfig(root)
+  assert.equal(config.hostCua.guiKit.url, DEFAULTS.hostCua.guiKit.url)
+  assert.equal(config.hostCua.guiKit.token, '')
+  assert.equal(config.hostCua.guiKit.tokenFile, '')
 })
