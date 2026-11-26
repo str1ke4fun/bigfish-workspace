@@ -1,6 +1,6 @@
 # 分布式 CUA 与专用副屏托管（方向记录）
 
-状态：**未调研**（仅记录方向；未做技术调研、未设计、未排期）
+状态：**部分调研**（原子能力与场景探索见 `docs/research/2026-11-26-cua-atomic-capabilities-and-scenarios.md`；仍未设计、未排期）
 日期：2026-11-25
 范围：未来方向；不影响当前 host-cua v1
 
@@ -44,6 +44,7 @@
 
 ## 6. 关联
 
+- `docs/research/2026-11-26-cua-atomic-capabilities-and-scenarios.md`（原子能力矩阵、三场景、结论修正）
 - `docs/research/2026-11-25-host-cua-verification.md`
 - `docs/superpowers/plans/2026-11-25-host-cua-execution.md`
 - `docs/superpowers/specs/2026-11-25-host-cua-architecture-design.md`
