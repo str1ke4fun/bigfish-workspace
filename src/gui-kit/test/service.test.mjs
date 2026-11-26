@@ -265,7 +265,7 @@ test('setDriver does not mutate the caller config object', async (t) => {
   assert.equal(config.driver.exe, 'C:\\old\\cua-driver.exe')
 })
 
-test('createCapabilities registers exactly the core names', () => {
+test('createCapabilities registers exactly the registered names', () => {
   const map = createCapabilities({
     driver: fakeDriver(),
     media: { saveImage: async () => ({ path: 'x' }) },
@@ -287,6 +287,9 @@ test('createCapabilities registers exactly the core names', () => {
     'observe.snapshot',
     'observe.verify',
     'targets.list',
+    'web.bind',
+    'web.prepare',
+    'web.state',
   ])
 })
 

@@ -5,8 +5,8 @@
  * `(args, lease) => Promise<result>`. The service looks up names here, so the
  * registry — not the transport — is the authority on what can be called.
  *
- * Task 10 registers only the core names. Tasks 13–16 append web/workspace/
- * frames names to the same map; this module must not import those files.
+ * Task 10 registers the core names; later tasks append web/workspace/frames
+ * names to the same map. Task 13 adds the browser binding/state names.
  *
  * Every input capability is wrapped in `withTargetLock(targetKey(target), …)`
  * so two calls for the same target never overlap: preemption changes who owns
@@ -19,6 +19,7 @@ import { displaySnapshot, diff, find, snapshot, verify } from './observe.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
 import { GuiError } from './errors.js'
+import { bindBrowser, browserState, prepareBrowser } from './web.js'
 
 /** Names treated as input for lease-mode gating by the service. */
 const INPUT_NAMES = new Set([
@@ -99,6 +100,29 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     deny: lease?.apps?.deny,
     app: args.app,
     onScreen: args.onScreen,
+  }))
+
+  map.set('web.prepare', async (args = {}, lease) => prepareBrowser({
+    driver,
+    lease,
+    mode: args.mode,
+    name: args.name,
+    allowLaunch: args.allowLaunch ?? args.allow_launch,
+  }))
+
+  map.set('web.bind', async (args = {}, lease) => bindBrowser({
+    driver,
+    lease,
+    pid: args.pid,
+    windowId: args.windowId ?? args.window_id,
+  }))
+
+  map.set('web.state', async (args = {}, lease) => browserState({
+    driver,
+    lease,
+    media,
+    target: args.target,
+    screenshot: args.screenshot,
   }))
 
   map.set('observe.snapshot', async (args = {}, lease) => snapshot({
