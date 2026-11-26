@@ -95,7 +95,7 @@ test('exclusive cannot preempt another exclusive claim', () => {
   assert.equal(c.owner('w:1:2'), 'a')
 })
 
-test('same lease re-acquire is idempotent and may upgrade to exclusive', () => {
+test('same lease re-acquire keeps ownership and may upgrade to exclusive', () => {
   const audit = fakeAudit()
   const c = createClaims({ now: () => 1, audit })
 
@@ -110,6 +110,50 @@ test('same lease re-acquire is idempotent and may upgrade to exclusive', () => {
     () => c.acquire('b', 'w:1:2', { exclusive: true }),
     (err) => err.code === 'TARGET_BUSY',
   )
+})
+
+test('same-lease acquires are refcounted until the last release', () => {
+  const audit = fakeAudit()
+  const c = createClaims({ now: () => 1, audit })
+
+  c.acquire('a', 'w:1:2', { exclusive: true })
+  c.acquire('a', 'w:1:2')
+
+  // One in-flight action finishing does not drop the claim while another
+  // same-lease action still holds a reference.
+  assert.equal(c.release('a', 'w:1:2'), 1)
+  assert.equal(c.owner('w:1:2'), 'a')
+  assert.throws(
+    () => c.acquire('b', 'w:1:2'),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+  assert.throws(
+    () => c.acquire('b', 'w:1:2', { exclusive: true }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+
+  // The last reference frees the claim; only then can another lease take it.
+  assert.equal(c.release('a', 'w:1:2'), 1)
+  assert.equal(c.owner('w:1:2'), null)
+  assert.equal(c.acquire('b', 'w:1:2'), true)
+
+  // Only the real acquire/release transitions are audited.
+  assert.deepEqual(audit.entries, [
+    { kind: 'claim', key: 'w:1:2', leaseId: 'a', action: 'acquire' },
+    { kind: 'claim', key: 'w:1:2', leaseId: 'a', action: 'release' },
+    { kind: 'claim', key: 'w:1:2', leaseId: 'b', action: 'acquire' },
+  ])
+})
+
+test('releaseAll frees a refcounted claim regardless of its count', () => {
+  const c = createClaims({ now: () => 1 })
+  c.acquire('a', 'w:1:2')
+  c.acquire('a', 'w:1:2')
+  c.acquire('a', 'w:1:2')
+
+  assert.equal(c.releaseAll('a'), 1)
+  assert.equal(c.owner('w:1:2'), null)
+  assert.equal(c.acquire('b', 'w:1:2'), true)
 })
 
 test('owner is null for unknown keys and after release', () => {

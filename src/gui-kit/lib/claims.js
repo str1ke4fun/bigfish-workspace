@@ -11,7 +11,9 @@
  *   - `exclusive` 租约可以抢占非独占 claim（记审计后成为新 owner）；
  *   - `exclusive` 不能抢占另一个 `exclusive` claim，同样 `TARGET_BUSY`：
  *     两个独占租约互踩只会让两边都不安全；
- *   - 同一租约重复 acquire 是幂等的，并可以把自己升级成 exclusive；
+ *   - 同一租约重复 acquire 保持 owner 不变、可以把自己升级成 exclusive，
+ *     并给 (leaseId, key) 的引用计数加一；release 减一，减到零才真正释放。
+ *     这样同一租约的并发动作不会因为先完成的那个 release 而提前丢掉归属；
  *   - release / releaseAll 只释放该租约自己的 claim，重复调用幂等；
  *   - 任何租约都能读 owner，但不能释放别人的 claim。
  *
@@ -58,7 +60,7 @@ export function createClaims({ now = Date.now, audit } = {}) {
     throw new TypeError('claims audit must expose write(entry)')
   }
 
-  /** key -> { leaseId, exclusive, since } */
+  /** key -> { leaseId, exclusive, count, since } */
   const claims = new Map()
 
   function currentTime() {
@@ -97,13 +99,15 @@ export function createClaims({ now = Date.now, audit } = {}) {
 
     const existing = claims.get(targetKey)
     if (!existing) {
-      claims.set(targetKey, { leaseId: id, exclusive, since: currentTime() })
+      claims.set(targetKey, { leaseId: id, exclusive, count: 1, since: currentTime() })
       emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'acquire' })
       return true
     }
 
-    // Same lease: idempotent, and an exclusive request upgrades the claim.
+    // Same lease: keep ownership, add a reference, and an exclusive request
+    // upgrades the claim. Only the last release frees it.
     if (existing.leaseId === id) {
+      existing.count += 1
       if (exclusive) existing.exclusive = true
       return true
     }
@@ -113,7 +117,7 @@ export function createClaims({ now = Date.now, audit } = {}) {
       throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
     }
 
-    claims.set(targetKey, { leaseId: id, exclusive: true, since: currentTime() })
+    claims.set(targetKey, { leaseId: id, exclusive: true, count: 1, since: currentTime() })
     emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'preempt' })
     return true
   }
@@ -124,11 +128,11 @@ export function createClaims({ now = Date.now, audit } = {}) {
   }
 
   /**
-   * 释放本租约的 claim。传 `key` 只释放该目标（act 每个动作结束用这个），
-   * 不传则释放该租约的全部 claim（等同于 releaseAll）。别的租约的 claim
-   * 永远不受影响。
+   * 释放本租约的 claim。传 `key` 只释放该目标的一个引用（act 每个动作结束
+   * 用这个）：引用计数减到零才真正删除并记审计。不传则释放该租约的全部
+   * claim（等同于 releaseAll）。别的租约的 claim 永远不受影响。
    *
-   * @returns {number} 实际释放的 claim 数
+   * @returns {number} 实际释放的引用数
    */
   function release(leaseId, key) {
     const id = requireText(leaseId, 'leaseId')
@@ -138,11 +142,17 @@ export function createClaims({ now = Date.now, audit } = {}) {
     const existing = claims.get(targetKey)
     if (!existing || existing.leaseId !== id) return 0
 
+    if (existing.count > 1) {
+      existing.count -= 1
+      return 1
+    }
+
     claims.delete(targetKey)
     emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'release' })
     return 1
   }
 
+  /** 不管引用计数，释放该租约的全部 claim（撤销/过期时用）。 */
   function releaseAll(leaseId) {
     const id = requireText(leaseId, 'leaseId')
     let released = 0
