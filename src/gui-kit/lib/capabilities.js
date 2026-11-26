@@ -19,7 +19,19 @@ import { displaySnapshot, diff, find, snapshot, verify } from './observe.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
 import { GuiError } from './errors.js'
-import { bindBrowser, browserState, prepareBrowser } from './web.js'
+import {
+  bindBrowser,
+  browserState,
+  prepareBrowser,
+  webClick,
+  webDialog,
+  webDownload,
+  webNavigate,
+  webSelect,
+  webSnapshot,
+  webType,
+  webUpload,
+} from './web.js'
 
 /** Names treated as input for lease-mode gating by the service. */
 const INPUT_NAMES = new Set([
@@ -30,13 +42,13 @@ const INPUT_NAMES = new Set([
   'act.drag',
   'act.menu',
   'act.set_value',
-  // Reserved for Tasks 13–16; observation names stay allowed for observe.
-  'web.navigate',
+  // Web input only. `web.snapshot`, `web.navigate` and `web.download` are
+  // observation/lifecycle names: navigation is checked at the destination and
+  // download is a free lifecycle action in policy.js.
   'web.click',
   'web.type',
   'web.select',
   'web.upload',
-  'web.download',
   'web.dialog',
 ])
 
@@ -62,6 +74,17 @@ function locked(target, lease, leases, now, run) {
     assertLeaseLive(lease, leases, now)
     return run()
   })
+}
+
+/** Best-effort audit write; a broken audit never affects the capability. */
+function auditWrite(sink, entry) {
+  if (!sink || typeof sink.write !== 'function') return
+  try {
+    const pending = sink.write(entry)
+    if (pending && typeof pending.then === 'function') pending.then(undefined, () => {})
+  } catch {
+    // Audit failures are logged by the audit sink itself.
+  }
 }
 
 /** Fail if the lease was revoked/expired while this action was queued. */
@@ -103,10 +126,18 @@ function aliasArg(args, camel, snake) {
  *   leases?: object,
  *   claims?: object,
  *   now?: () => number,
+ *   audit?: { write(entry: object): Promise<void> | void },
  * }} deps
  * @returns {Map<string, (args: object, lease: object) => Promise<unknown>>}
  */
-export function createCapabilities({ driver, media, leases, claims, now = Date.now } = {}) {
+export function createCapabilities({
+  driver,
+  media,
+  leases,
+  claims,
+  now = Date.now,
+  audit,
+} = {}) {
   const map = new Map()
 
   map.set('targets.list', async (args = {}, lease) => listWindowTargets(driver, {
@@ -138,6 +169,85 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     target: args.target,
     screenshot: args.screenshot,
   }))
+
+  map.set('web.snapshot', async (args = {}, lease) => webSnapshot({
+    driver,
+    lease,
+    media,
+    target: args.target,
+    detail: args.detail,
+    screenshot: args.screenshot,
+    query: args.query,
+  }))
+
+  map.set('web.navigate', async (args = {}, lease) => webNavigate({
+    driver,
+    lease,
+    target: args.target,
+    url: args.url,
+  }))
+
+  map.set('web.download', async (args = {}, lease) => {
+    const result = await webDownload({
+      driver,
+      lease,
+      target: args.target,
+      ref: args.ref,
+      directory: args.directory,
+    })
+    // Downloads record file names only; contents and paths never enter audit.
+    auditWrite(audit, {
+      kind: 'download',
+      name: 'web.download',
+      leaseId: lease?.id,
+      files: result.files ?? [],
+    })
+    return result
+  })
+
+  map.set('web.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webClick({
+    driver,
+    lease,
+    target: args.target,
+    ref: args.ref,
+    now,
+  })))
+
+  map.set('web.type', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webType({
+    driver,
+    lease,
+    target: args.target,
+    ref: args.ref,
+    text: args.text,
+    replace: args.replace,
+    now,
+  })))
+
+  map.set('web.select', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webSelect({
+    driver,
+    lease,
+    target: args.target,
+    ref: args.ref,
+    value: args.value,
+    now,
+  })))
+
+  map.set('web.upload', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webUpload({
+    driver,
+    lease,
+    target: args.target,
+    ref: args.ref,
+    paths: args.paths,
+    now,
+  })))
+
+  map.set('web.dialog', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webDialog({
+    driver,
+    lease,
+    target: args.target,
+    action: args.action,
+    now,
+  })))
 
   map.set('observe.snapshot', async (args = {}, lease) => snapshot({
     driver,

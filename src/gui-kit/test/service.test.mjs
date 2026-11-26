@@ -288,8 +288,16 @@ test('createCapabilities registers exactly the registered names', () => {
     'observe.verify',
     'targets.list',
     'web.bind',
+    'web.click',
+    'web.dialog',
+    'web.download',
+    'web.navigate',
     'web.prepare',
+    'web.select',
+    'web.snapshot',
     'web.state',
+    'web.type',
+    'web.upload',
   ])
 })
 

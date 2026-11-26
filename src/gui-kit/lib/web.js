@@ -1,6 +1,6 @@
 /**
  * web.js —— browser targets over CDP: isolated profiles, existing-profile
- * binding and tab state.
+ * binding, tab state, page observation and page actions.
  *
  * Every operation goes through the driver's browser tools; this module never
  * speaks CDP itself and never falls back to pixel automation:
@@ -9,7 +9,11 @@
  *     existing browser window with an explicit `existing_profile` strategy;
  *   - `get_browser_state` mints the tab identity. Isolated prepares use the
  *     snapshot shape `{ target_id, tab_id }`; existing-profile binds use the
- *     bind shape `{ pid, window_id }`.
+ *     bind shape `{ pid, window_id }`;
+ *   - `browser_navigate`, `browser_click`, `browser_type`, `browser_select`,
+ *     `browser_set_input_files`, `browser_download` and `browser_dialog` drive
+ *     the bound page by semantic ref. Every action re-reads the tab state and
+ *     re-checks its origin before the action tool runs.
  *
  * The tab URL is always read from the driver state and checked against
  * `lease.web.origins` (scheme + host + port). A missing, invalid or mismatched
@@ -25,14 +29,20 @@
  * screenshot bytes go through the media store and are never returned inline.
  */
 
+import { stat } from 'node:fs/promises'
+import { basename, isAbsolute } from 'node:path'
+
+import { looksLikeSecret } from './act.js'
 import { GuiError } from './errors.js'
-import { isOriginAllowed } from './policy.js'
+import { normalizeElements, redactElements } from './observe.js'
+import { DETAILS, checkBudget, isOriginAllowed, resolveDetail } from './policy.js'
 import { targetKey } from './targets.js'
 
 const PROFILE_MODES = new Set(['isolated_new', 'isolated_named'])
 /** One path component only: no separators, leading dot, traversal or drives. */
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const TITLE_LIMIT = 200
+const HIDDEN_TITLE = '[标题已隐藏]'
 
 function bad(message) {
   throw new GuiError('BAD_ARGS', message)
@@ -575,4 +585,540 @@ export async function browserState({
   }
   out.image = { path: saved.path }
   return out
+}
+
+// ---------------------------------------------------------------------------
+// Page observation and actions over CDP
+// ---------------------------------------------------------------------------
+//
+// Every action below re-reads `get_browser_state` and re-checks the live tab
+// origin against `lease.web.origins` *before* issuing the action tool, so a
+// page that redirected to another origin cannot be driven through an old
+// binding. Input actions also consume the lease budget. Elements are always
+// addressed by semantic `ref`; no pixel coordinate ever reaches the driver.
+//
+// After `webNavigate` the refs from an earlier snapshot are invalid: the new
+// document has a new ref space, so callers must take a fresh `webSnapshot`
+// before clicking or typing.
+
+function tabArgs(target) {
+  return { target_id: target.targetId, tab_id: target.tabId }
+}
+
+function targetCopy(target) {
+  return {
+    kind: 'tab',
+    browserPid: target.browserPid,
+    targetId: target.targetId,
+    tabId: target.tabId,
+  }
+}
+
+/** One state read whose URL is checked against the lease before it is used. */
+async function readTabState({ driver, lease, target, extra, fallback }) {
+  const result = await callBrowser(driver, 'get_browser_state', {
+    ...tabArgs(target),
+    ...extra,
+  }, fallback ?? 'WEB_NOT_READY')
+  const state = payloadOf(result)
+  assertStateTarget(state, target)
+  const url = urlOf(state)
+  assertOrigin(lease, url)
+  return { state, url, result }
+}
+
+/** Re-check the current page origin before every action. */
+async function preflightTab({ driver, lease, target }) {
+  return readTabState({ driver, lease, target })
+}
+
+/** `observe` leases may never drive web input, even outside the service. */
+function assertNotObserve(lease) {
+  if (lease?.mode === 'observe') {
+    throw new GuiError('MODE_DENIED', 'observe leases cannot drive web input')
+  }
+}
+
+/** A finite clock for the shared budget state. */
+function clockOf(now) {
+  let ms
+  try {
+    ms = Number(now())
+  } catch {
+    ms = Number.NaN
+  }
+  if (!Number.isFinite(ms)) bad('web actions require a finite now')
+  return ms
+}
+
+function requireWebRef(ref, action) {
+  if (typeof ref !== 'string' || !ref.trim()) {
+    bad(`${action} requires a ref`)
+  }
+  return ref.trim()
+}
+
+function resolveWebDetail(lease, detail) {
+  if (detail === undefined || detail === null) return resolveDetail(lease, '')
+  if (typeof detail !== 'string' || !DETAILS.includes(detail)) {
+    bad(`unknown detail: ${String(detail)}`)
+  }
+  return detail
+}
+
+function titleForDetail(title, level) {
+  if (level === 'structure' || level === 'none') return HIDDEN_TITLE
+  return safeTitle(title)
+}
+
+function actionOk() {
+  return { ok: true }
+}
+
+/** Absolute, existing file paths only; the driver reads them, never us. */
+async function requireExistingFiles(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    bad('webUpload requires a non-empty paths array')
+  }
+  const out = []
+  for (const raw of paths) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      bad('upload paths must be non-empty strings')
+    }
+    const path = raw.trim()
+    if (!isAbsolute(path)) bad('upload paths must be absolute')
+    let info
+    try {
+      info = await stat(path)
+    } catch {
+      bad(`upload path does not exist: ${safeFileName(path)}`)
+    }
+    if (!info.isFile()) bad(`upload path is not a file: ${safeFileName(path)}`)
+    out.push(path)
+  }
+  return out
+}
+
+/** Absolute, existing directory only. */
+async function requireExistingDirectory(directory) {
+  if (typeof directory !== 'string' || !directory.trim()) {
+    bad('webDownload requires a directory')
+  }
+  const path = directory.trim()
+  if (!isAbsolute(path)) bad('download directory must be absolute')
+  let info
+  try {
+    info = await stat(path)
+  } catch {
+    bad(`download directory does not exist: ${safeFileName(path)}`)
+  }
+  if (!info.isDirectory()) bad('download directory must be a directory')
+  return path
+}
+
+/** A bare file name from either POSIX or Windows-style driver metadata. */
+function safeFileName(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim().replace(/\\/g, '/')
+  if (!text) return ''
+  return basename(text).trim()
+}
+
+/**
+ * Download metadata is reduced to file names. The driver may report paths or
+ * file contents; neither is returned (spec: audit only file names).
+ */
+function downloadNamesOf(result) {
+  const state = payloadOf(result)
+  const names = []
+  const add = (value) => {
+    const name = safeFileName(value)
+    if (name) names.push(name)
+  }
+  for (const key of ['files', 'downloads']) {
+    const rows = state[key]
+    if (!Array.isArray(rows)) continue
+    for (const row of rows) {
+      if (typeof row === 'string') add(row)
+      else if (row && typeof row === 'object') add(row.name ?? row.path ?? row.filename)
+    }
+  }
+  add(state.filename)
+  add(state.file)
+  add(state.path)
+  return [...new Set(names)]
+}
+
+/** A navigable destination: absolute http(s), no embedded credentials. */
+function requireNavigationUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) {
+    bad('webNavigate requires a url')
+  }
+  const text = value.trim()
+  let url
+  try {
+    url = new URL(text)
+  } catch {
+    bad('webNavigate requires an absolute http(s) url')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    bad('webNavigate only supports http(s) urls')
+  }
+  if (url.username || url.password) {
+    bad('webNavigate refuses urls with embedded credentials')
+  }
+  return text
+}
+
+/**
+ * Observe one bound tab and map its CDP semantic refs onto the shared element
+ * shape `{ ref, role, name, value, actions, frame }`.
+ *
+ * Redaction matches windows: `full` keeps text, `structure` keeps control
+ * roles/names and redacts body text, `image` returns only the screenshot, and
+ * `none` returns metadata without reading the page at all. A screenshot is
+ * captured only after the plain state's origin check, and its bytes always go
+ * through `media.saveImage`.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {'full'|'structure'|'image'|'none'} [options.detail] Defaults to the lease detail.
+ * @param {boolean} [options.screenshot] Capture alongside a tree level; `image` always captures.
+ * @param {string} [options.query] Forwarded to the driver's tree query.
+ * @param {{ saveImage(buffer: Buffer, options?: object): Promise<{ path: string }> }} [options.media]
+ * @returns {Promise<object>} Snapshot with a CDP `source` and semantic refs.
+ */
+export async function webSnapshot({
+  driver,
+  lease,
+  target,
+  detail,
+  screenshot,
+  media,
+  query,
+} = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webSnapshot requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  if (screenshot !== undefined && typeof screenshot !== 'boolean') {
+    bad('screenshot must be a boolean')
+  }
+  const level = resolveWebDetail(lease, detail)
+
+  const snap = {
+    target: targetCopy(target),
+    url: '',
+    title: HIDDEN_TITLE,
+    detail: level,
+    snapshotId: '',
+    captureId: '',
+    source: 'cdp',
+    image: null,
+    elements: [],
+    truncated: false,
+  }
+  // `none` is metadata-only: never touch get_browser_state.
+  if (level === 'none') return snap
+
+  const wantedTree = level !== 'image'
+  // `image` is the screenshot-only level. A tree level captures only when the
+  // caller explicitly asks, so a plain `full` snapshot never requires media.
+  const wantedImage = level === 'image' || (wantedTree && screenshot === true)
+  if (wantedImage && (!media || typeof media.saveImage !== 'function')) {
+    throw new GuiError('BAD_ARGS', 'webSnapshot with a screenshot requires media.saveImage')
+  }
+
+  const args = {}
+  if (query !== undefined && query !== null && asString(query).trim() !== '') {
+    if (typeof query !== 'string') bad('query must be a string')
+    args.query = query.trim()
+  }
+
+  const { state, url } = await readTabState({
+    driver,
+    lease,
+    target,
+    extra: args,
+  })
+
+  if (wantedTree) {
+    snap.elements = redactElements(normalizeElements(state.elements, 'cdp'), level)
+  }
+  snap.url = safeUrl(url)
+  snap.title = titleForDetail(state.title, level)
+  snap.snapshotId = asString(state.snapshot_id ?? state.snapshotId)
+  snap.captureId = asString(state.capture_id ?? state.captureId)
+  snap.truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
+
+  if (!wantedImage) return snap
+
+  const shot = await readTabState({
+    driver,
+    lease,
+    target,
+    extra: { ...args, include_screenshot: true },
+  })
+  const buffer = imageBufferOf(shot.result, shot.state)
+  if (!buffer) throw new GuiError('CAPTURE_INVALID', 'driver returned no screenshot')
+  const saved = await media.saveImage(buffer, { prefix: 'web', ext: 'png' })
+  if (!saved || typeof saved.path !== 'string' || !saved.path) {
+    throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
+  }
+  snap.image = { path: saved.path }
+  return snap
+}
+
+/**
+ * Navigate a bound tab.
+ *
+ * The destination is validated (absolute http(s), no userinfo) and checked
+ * against `lease.web.origins` before the driver is called. The current page's
+ * origin is re-checked next, then `browser_navigate` runs, and a fresh state
+ * read returns the final URL/title (a redirect outside the allowlist fails
+ * here). **All refs from an earlier snapshot are invalid after this call**;
+ * take a new `webSnapshot` before the next click/type.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.url Absolute http(s) destination.
+ * @returns {Promise<{ target: object, url: string, title: string }>}
+ */
+export async function webNavigate({ driver, lease, target, url } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webNavigate requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  const destination = requireNavigationUrl(url)
+  assertOrigin(lease, destination)
+
+  // Fail closed when the bound page itself has moved off the allowlist.
+  await preflightTab({ driver, lease, target })
+
+  await callBrowser(driver, 'browser_navigate', {
+    ...tabArgs(target),
+    url: destination,
+  }, 'WEB_NOT_READY')
+
+  const { state, url: finalUrl } = await readTabState({ driver, lease, target })
+  return {
+    target: targetCopy(target),
+    url: safeUrl(finalUrl),
+    title: safeTitle(state.title),
+  }
+}
+
+/**
+ * Click a semantic CDP ref after re-checking the live origin.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.ref Semantic ref from the latest `webSnapshot`.
+ * @param {() => number} [options.now] Clock override for the budget.
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function webClick({ driver, lease, target, ref, now = Date.now } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webClick requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  assertNotObserve(lease)
+  const refText = requireWebRef(ref, 'webClick')
+  checkBudget(lease, { kind: 'web.click' }, clockOf(now))
+
+  await preflightTab({ driver, lease, target })
+  await callBrowser(driver, 'browser_click', {
+    ...tabArgs(target),
+    ref: refText,
+  }, 'DRIVER_EXIT')
+  return actionOk()
+}
+
+/**
+ * Type into a semantic CDP ref. Credential-shaped text is `INPUT_DENIED` and
+ * the characters are charged to the lease budget before any driver traffic.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.ref Semantic ref from the latest `webSnapshot`.
+ * @param {string} options.text
+ * @param {boolean} [options.replace]
+ * @param {() => number} [options.now]
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function webType({ driver, lease, target, ref, text, replace, now = Date.now } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webType requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  assertNotObserve(lease)
+  const refText = requireWebRef(ref, 'webType')
+  if (typeof text !== 'string') bad('webType requires text')
+  if (looksLikeSecret(text).hit) {
+    throw new GuiError('INPUT_DENIED', 'webType refuses credential-shaped text')
+  }
+  if (replace !== undefined && typeof replace !== 'boolean') {
+    bad('replace must be a boolean')
+  }
+  checkBudget(lease, { kind: 'web.type', text }, clockOf(now))
+
+  const args = { ...tabArgs(target), ref: refText, text }
+  if (typeof replace === 'boolean') args.replace = replace
+
+  await preflightTab({ driver, lease, target })
+  await callBrowser(driver, 'browser_type', args, 'DRIVER_EXIT')
+  return actionOk()
+}
+
+/**
+ * Select an option value on a semantic CDP ref.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.ref
+ * @param {string} options.value
+ * @param {() => number} [options.now]
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function webSelect({ driver, lease, target, ref, value, now = Date.now } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webSelect requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  assertNotObserve(lease)
+  const refText = requireWebRef(ref, 'webSelect')
+  if (typeof value !== 'string') bad('webSelect requires a string value')
+  if (looksLikeSecret(value).hit) {
+    throw new GuiError('INPUT_DENIED', 'webSelect refuses credential-shaped text')
+  }
+  checkBudget(lease, { kind: 'web.select' }, clockOf(now))
+
+  await preflightTab({ driver, lease, target })
+  await callBrowser(driver, 'browser_select', {
+    ...tabArgs(target),
+    ref: refText,
+    value,
+  }, 'DRIVER_EXIT')
+  return actionOk()
+}
+
+/**
+ * Set the input files of a file input. Every path must be absolute and exist;
+ * only names (never contents) are ever reported.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.ref
+ * @param {string[]} options.paths Absolute existing file paths.
+ * @param {() => number} [options.now]
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function webUpload({
+  driver,
+  lease,
+  target,
+  ref,
+  paths,
+  now = Date.now,
+} = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webUpload requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  assertNotObserve(lease)
+  const refText = requireWebRef(ref, 'webUpload')
+  const files = await requireExistingFiles(paths)
+  checkBudget(lease, { kind: 'web.upload' }, clockOf(now))
+
+  await preflightTab({ driver, lease, target })
+  await callBrowser(driver, 'browser_set_input_files', {
+    ...tabArgs(target),
+    ref: refText,
+    paths: files,
+  }, 'DRIVER_EXIT')
+  return actionOk()
+}
+
+/**
+ * Download through a semantic ref into an existing absolute directory.
+ *
+ * The driver's result is reduced to bare file names; paths and contents are
+ * never returned.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {string} options.ref
+ * @param {string} options.directory Absolute existing directory.
+ * @returns {Promise<{ ok: true, files?: string[] }>}
+ */
+export async function webDownload({ driver, lease, target, ref, directory } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webDownload requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  const refText = requireWebRef(ref, 'webDownload')
+  const targetDirectory = await requireExistingDirectory(directory)
+
+  await preflightTab({ driver, lease, target })
+  const result = await callBrowser(driver, 'browser_download', {
+    ...tabArgs(target),
+    ref: refText,
+    directory: targetDirectory,
+  }, 'DRIVER_EXIT')
+
+  const files = downloadNamesOf(result)
+  return files.length > 0 ? { ok: true, files } : actionOk()
+}
+
+/**
+ * Accept or dismiss a JavaScript dialog.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {{ kind: 'tab', browserPid: number, targetId: string, tabId: string }} options.target
+ * @param {'accept'|'dismiss'|string} options.action
+ * @param {() => number} [options.now]
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function webDialog({ driver, lease, target, action, now = Date.now } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('webDialog requires a driver')
+  }
+  requireTabTarget(target)
+  assertWebGrant(lease)
+  assertNotObserve(lease)
+  if (typeof action !== 'string' || !action.trim()) {
+    bad('webDialog requires an action')
+  }
+  const normalized = action.trim().toLowerCase()
+  checkBudget(lease, { kind: 'web.dialog' }, clockOf(now))
+
+  await preflightTab({ driver, lease, target })
+  await callBrowser(driver, 'browser_dialog', {
+    ...tabArgs(target),
+    action: normalized,
+  }, 'DRIVER_EXIT')
+  return actionOk()
 }

@@ -269,7 +269,7 @@ export function createService({
     }
 
     driver = created
-    capabilities = createCapabilities({ driver, media, leases, claims, now })
+    capabilities = createCapabilities({ driver, media, leases, claims, now, audit })
     return driver
   }
 
