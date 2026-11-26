@@ -3,12 +3,26 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const bin = fileURLToPath(new URL('../bin/gui-kit.mjs', import.meta.url))
+
+test('package manifest exposes the CLI bin and it is executable', () => {
+  const manifest = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
+  )
+  assert.deepEqual(manifest.bin, { 'gui-kit': './bin/gui-kit.mjs' })
+
+  const stat = statSync(bin)
+  assert.ok(stat.isFile(), 'bin target must exist')
+  assert.equal(readFileSync(bin, 'utf8').split('\n', 1)[0], '#!/usr/bin/env node')
+  if (process.platform !== 'win32') {
+    assert.ok((stat.mode & 0o111) !== 0, 'bin target must be executable')
+  }
+})
 
 /** Run the CLI with a fully controlled environment and collect its output. */
 function run(args, { env = {}, input } = {}) {

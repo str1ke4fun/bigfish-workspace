@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "零依赖的宿主 GUI 能力服务：观察、动作、工作区与会话原语。",
   "type": "module",
+  "bin": {
+    "gui-kit": "./bin/gui-kit.mjs"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./errors": "./lib/errors.js",
