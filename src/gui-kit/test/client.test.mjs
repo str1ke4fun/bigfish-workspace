@@ -161,6 +161,102 @@ test('client reports an unreachable service as GUI_KIT_UNAVAILABLE', async () =>
     () => c.createLease({ mode: 'observe' }),
     (err) => err instanceof GuiError
       && err.code === 'GUI_KIT_UNAVAILABLE'
-      && err.retryable === true,
+      && err.retryable === true
+      && /unreachable/.test(err.message),
   )
+})
+
+function abortError() {
+  const error = new Error('aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+/** A fetch that never settles unless the request signal aborts it. */
+function hangingFetch() {
+  return (url, init = {}) => new Promise((resolve, reject) => {
+    init.signal?.addEventListener('abort', () => reject(abortError()))
+  })
+}
+
+const isTimeout = (err) => err instanceof GuiError
+  && err.code === 'GUI_KIT_UNAVAILABLE'
+  && /timed out/.test(err.message)
+  && err.retryable === true
+
+test('client times out a fetch that never settles', async () => {
+  const c = createClient({ url: 'http://gui-kit.test', fetch: hangingFetch(), timeoutMs: 20 })
+  await assert.rejects(() => c.health(), isTimeout)
+})
+
+test('client times out while reading a slow response body', async () => {
+  const slowBody = (url, init = {}) => Promise.resolve({
+    ok: true,
+    status: 200,
+    text: () => new Promise((resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(abortError()))
+    }),
+  })
+  const c = createClient({ url: 'http://gui-kit.test', fetch: slowBody, timeoutMs: 20 })
+  await assert.rejects(() => c.state(), isTimeout)
+})
+
+test('client times out a hanging media read', async () => {
+  const c = createClient({
+    url: 'http://gui-kit.test',
+    lease: 'secret',
+    fetch: hangingFetch(),
+    timeoutMs: 20,
+  })
+  await assert.rejects(() => c.media('2026-01-01/frame.png'), isTimeout)
+})
+
+test('per-request timeoutMs overrides the client default', async () => {
+  const c = createClient({
+    url: 'http://gui-kit.test',
+    fetch: hangingFetch(),
+    timeoutMs: 5_000,
+  })
+  const started = Date.now()
+  await assert.rejects(() => c.health({ timeoutMs: 20 }), isTimeout)
+  assert.ok(Date.now() - started < 1_000, 'did not wait for the 5 s default')
+})
+
+test('a completed request clears its abort timer', async () => {
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const created = []
+  const cleared = []
+  let capture = false
+
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = realSetTimeout(fn, ms, ...args)
+    if (capture) created.push(id)
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    if (capture && created.includes(id)) cleared.push(id)
+    return realClearTimeout(id)
+  }
+
+  try {
+    const c = createClient({
+      url: 'http://gui-kit.test',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true }),
+      }),
+      timeoutMs: 30_000,
+    })
+    capture = true
+    assert.equal((await c.health()).ok, true)
+  } finally {
+    capture = false
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  }
+
+  assert.equal(created.length, 1)
+  assert.deepEqual(cleared, created, 'the abort timer is cleared after the body')
 })
