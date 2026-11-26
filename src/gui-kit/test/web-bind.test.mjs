@@ -51,13 +51,21 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
-function fakeDriver({ prepare = PREPARE_STATE, state = BROWSER_STATE, media } = {}) {
+function fakeDriver({
+  prepare = PREPARE_STATE,
+  state = BROWSER_STATE,
+  windows = [],
+  media,
+} = {}) {
   const calls = []
   const driver = {
     calls,
     media,
     async call(tool, args = {}) {
       calls.push({ tool, args })
+      if (tool === 'list_windows') {
+        return { structuredContent: { windows: clone(windows) } }
+      }
       if (tool === 'browser_prepare') {
         return typeof prepare === 'function' ? prepare(tool, args) : clone(prepare)
       }
@@ -98,7 +106,7 @@ test('isolated_named launches and returns a tab target', async () => {
   assert.equal(r.browserPid, 4242)
   assert.equal(r.targetId, 'T-1')
   assert.equal(r.tabId, 'tab-9')
-  assert.equal(targetKey(r.target), 't:4242:T-1:tab-9')
+  assert.equal(targetKey(r.target), 't:T-1:tab-9')
 
   const [prepare] = callsOf(driver, 'browser_prepare')
   assert.deepEqual(prepare.args, {
@@ -117,6 +125,42 @@ test('isolated_new omits the name and defaults allow_launch to false', async () 
   const [prepare] = callsOf(driver, 'browser_prepare')
   assert.deepEqual(prepare.args.profile, { mode: 'isolated_new' })
   assert.equal(prepare.args.allow_launch, false)
+})
+
+test('prepare captures the browser app for lease input policy', async () => {
+  const driver = fakeDriver({
+    windows: [
+      { pid: 1, app_name: 'Other.exe' },
+      { pid: 4242, app_name: 'Chrome.exe' },
+    ],
+  })
+  const r = await prepareBrowser({
+    driver,
+    lease: webLease(),
+    mode: 'isolated_named',
+    name: 'saas',
+    allowLaunch: true,
+  })
+  assert.equal(r.target.app, 'Chrome.exe')
+
+  // When list_windows has no matching row, the state payload is the fallback.
+  const fallback = fakeDriver({
+    windows: [],
+    state: {
+      structuredContent: {
+        ...BROWSER_STATE.structuredContent,
+        app_name: 'Edge.exe',
+      },
+    },
+  })
+  const f = await prepareBrowser({
+    driver: fallback,
+    lease: webLease(),
+    mode: 'isolated_named',
+    name: 'saas',
+    allowLaunch: true,
+  })
+  assert.equal(f.target.app, 'Edge.exe')
 })
 
 test('invalid profile modes and missing names are BAD_ARGS before driver traffic', async () => {
@@ -259,7 +303,7 @@ test('existing-profile bind uses pid/window_id and mints ids from the state', as
   assert.equal(r.browserPid, 555)
   assert.equal(r.targetId, 'T-2')
   assert.equal(r.tabId, 'tab-3')
-  assert.equal(targetKey(r.target), 't:555:T-2:tab-3')
+  assert.equal(targetKey(r.target), 't:T-2:tab-3')
 
   const [prepare] = callsOf(driver, 'browser_prepare')
   assert.deepEqual(prepare.args, {
@@ -617,7 +661,8 @@ test('capability registry exposes web.prepare/bind/state as non-input', async ()
     callsOf(bindDriver, 'get_browser_state').at(-1).args,
     { target_id: 'T-2', tab_id: 'tab-3' },
   )
-  assert.equal(bindDriver.calls.length, 3)
+  // prepare + state + app discovery, then one explicit web.state read.
+  assert.equal(bindDriver.calls.length, 4)
 
   // Conflicting aliases are a client bug, not a preference.
   await assert.rejects(
@@ -634,5 +679,6 @@ test('capability registry exposes web.prepare/bind/state as non-input', async ()
     ),
     (err) => err.code === 'BAD_ARGS',
   )
-  assert.equal(bindDriver.calls.length, 3)
+  // prepare + state + app discovery, then one explicit web.state read.
+  assert.equal(bindDriver.calls.length, 4)
 })

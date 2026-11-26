@@ -2,8 +2,9 @@
  * claims.js —— 目标归属与输入串行（spec §7.4）。
  *
  * 一个 claim 表示“某个租约正在操作某个目标”。key 用 targets.js 的
- * `targetKey`：`w:<pid>:<windowId>`、`t:<browserPid>:<targetId>:<tabId>`、
- * `d:<displayId>`。
+ * `targetKey`：`w:<pid>:<windowId>`、`t:<targetId>:<tabId>`、
+ * `d:<displayId>`。网页 tab 不带 browserPid：同一个 tab 换一个 pid 也不能
+ * 分裂成两个 claim/lock 身份。
  *
  * 规则：
  *   - 观察不需要 claim，只有输入动作 acquire；

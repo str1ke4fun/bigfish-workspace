@@ -61,10 +61,14 @@ function normalizeBounds(raw) {
 
 /**
  * Give a target a stable wire identity.
+ *
+ * Tabs are keyed by `targetId:tabId` only. The browser pid is caller-supplied
+ * metadata and must not be able to split one tab into two lock/claim identities.
+ *
  * @param {{kind:'window',pid:number,windowId:number|string}
  *   | {kind:'tab',browserPid:number,targetId:string,tabId:string}
  *   | {kind:'display',id:string}} target
- * @returns {string} `w:<pid>:<windowId>`, `t:<browserPid>:<targetId>:<tabId>` or `d:<id>`
+ * @returns {string} `w:<pid>:<windowId>`, `t:<targetId>:<tabId>` or `d:<id>`
  */
 export function targetKey(target) {
   if (!target || typeof target !== 'object') {
@@ -74,8 +78,7 @@ export function targetKey(target) {
     case 'window':
       return `w:${requiredPart(target.pid, 'pid')}:${requiredPart(target.windowId, 'windowId')}`
     case 'tab':
-      return `t:${requiredPart(target.browserPid, 'browserPid')}`
-        + `:${requiredPart(target.targetId, 'targetId')}:${requiredPart(target.tabId, 'tabId')}`
+      return `t:${requiredPart(target.targetId, 'targetId')}:${requiredPart(target.tabId, 'tabId')}`
     case 'display':
       return `d:${requiredPart(target.id, 'id')}`
     default:

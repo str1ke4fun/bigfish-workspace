@@ -208,6 +208,7 @@ export function createCapabilities({
   map.set('web.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webClick({
     driver,
     lease,
+    claims,
     target: args.target,
     ref: args.ref,
     now,
@@ -216,6 +217,7 @@ export function createCapabilities({
   map.set('web.type', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webType({
     driver,
     lease,
+    claims,
     target: args.target,
     ref: args.ref,
     text: args.text,
@@ -226,6 +228,7 @@ export function createCapabilities({
   map.set('web.select', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webSelect({
     driver,
     lease,
+    claims,
     target: args.target,
     ref: args.ref,
     value: args.value,
@@ -235,6 +238,7 @@ export function createCapabilities({
   map.set('web.upload', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webUpload({
     driver,
     lease,
+    claims,
     target: args.target,
     ref: args.ref,
     paths: args.paths,
@@ -244,6 +248,7 @@ export function createCapabilities({
   map.set('web.dialog', async (args = {}, lease) => locked(args.target, lease, leases, now, () => webDialog({
     driver,
     lease,
+    claims,
     target: args.target,
     action: args.action,
     now,

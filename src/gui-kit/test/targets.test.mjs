@@ -90,7 +90,7 @@ test('targetKey is stable for all three target shapes', () => {
   assert.equal(targetKey({ kind: 'window', pid: 2, windowId: 5 }), 'w:2:5')
   assert.equal(
     targetKey({ kind: 'tab', browserPid: 10, targetId: 'T1', tabId: 'tab-7' }),
-    't:10:T1:tab-7',
+    't:T1:tab-7',
   )
   assert.equal(targetKey({ kind: 'display', id: 'primary' }), 'd:primary')
   assert.equal(targetKey({ kind: 'window', pid: 2, windowId: 5 }), targetKey({ kind: 'window', pid: 2, windowId: 5 }))
