@@ -82,6 +82,13 @@ function fakeDriver({ state = browserState(), results = {} } = {}) {
     calls,
     async call(tool, args = {}) {
       calls.push({ tool, args })
+      // Driver 0.55.0 refuses browser operations without an explicit session.
+      if ((tool === 'get_browser_state' || tool.startsWith('browser_')) && !args.session) {
+        return {
+          isError: true,
+          structuredContent: { error_code: 'authorization_host_failed' },
+        }
+      }
       if (tool === 'get_browser_state') {
         return typeof state === 'function' ? state(tool, args) : clone(state)
       }
@@ -107,6 +114,14 @@ function fakeDriver({ state = browserState(), results = {} } = {}) {
 
 function callsOf(driver, tool) {
   return driver.calls.filter((call) => call.tool === tool)
+}
+
+/** Assert browser args minus the session, and that a session is present. */
+function assertSessionArgs(actual, expected) {
+  assert.equal(typeof actual.session, 'string')
+  assert.ok(actual.session, 'browser calls must carry a session')
+  const { session, ...rest } = actual
+  assert.deepEqual(rest, expected)
 }
 
 async function waitFor(predicate) {
@@ -195,7 +210,7 @@ test('navigation re-checks the live origin, then navigates and returns the new U
     'browser_navigate',
     'get_browser_state',
   ])
-  assert.deepEqual(callsOf(driver, 'browser_navigate')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_navigate')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     url: 'https://app.example.com/next',
@@ -329,7 +344,7 @@ test('webClick re-checks origin, then clicks the semantic ref', async () => {
     'get_browser_state',
     'browser_click',
   ])
-  assert.deepEqual(callsOf(driver, 'browser_click')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_click')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:1',
@@ -492,7 +507,7 @@ test('webType forwards text and replace', async () => {
   })
 
   assert.deepEqual(out, { ok: true })
-  assert.deepEqual(callsOf(driver, 'browser_type')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_type')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:2',
@@ -514,7 +529,7 @@ test('webSelect forwards the option value', async () => {
   })
 
   assert.deepEqual(out, { ok: true })
-  assert.deepEqual(callsOf(driver, 'browser_select')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_select')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:3',
@@ -564,7 +579,7 @@ test('webUpload forwards absolute existing file paths', async (t) => {
   })
 
   assert.deepEqual(out, { ok: true })
-  assert.deepEqual(callsOf(driver, 'browser_set_input_files')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_set_input_files')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:4',
@@ -688,7 +703,7 @@ test('webDownload forwards the directory and returns only file names', async (t)
   const text = JSON.stringify(out)
   assert.equal(text.includes(dir), false)
   assert.equal(text.includes('secret-file-contents'), false)
-  assert.deepEqual(callsOf(driver, 'browser_download')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_download')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:5',
@@ -760,7 +775,7 @@ test('webDialog requires an action and forwards it', async () => {
 
   const out = await webDialog({ driver, lease: webLease(), target: TAB, action: 'accept' })
   assert.deepEqual(out, { ok: true })
-  assert.deepEqual(callsOf(driver, 'browser_dialog')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_dialog')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     action: 'accept',
@@ -1244,9 +1259,67 @@ test('web.click through the registry locks the target and forwards the ref', asy
 
   const out = await map.get('web.click')({ target: TAB, ref: 'p1:1' }, webLease())
   assert.deepEqual(out, { ok: true })
-  assert.deepEqual(callsOf(driver, 'browser_click')[0].args, {
+  assertSessionArgs(callsOf(driver, 'browser_click')[0].args, {
     target_id: 'T-1',
     tab_id: 'tab-9',
     ref: 'p1:1',
   })
+})
+
+test('every browser operation uses the binding session', async () => {
+  const driver = fakeDriver()
+  const lease = webLease()
+  const statFile = async () => ({
+    isFile: () => true,
+    isDirectory: () => true,
+  })
+
+  // A fresh snapshot gives click/type/select/download a current ref space.
+  await webSnapshot({ driver, lease, target: TAB, detail: 'full', screenshot: false })
+  await webNavigate({ driver, lease, target: TAB, url: ALLOWED })
+  await webSnapshot({ driver, lease, target: TAB, detail: 'full', screenshot: false })
+  await webClick({ driver, lease, target: TAB, ref: 'p1:1' })
+  await webType({ driver, lease, target: TAB, ref: 'p1:2', text: 'hello' })
+  await webSelect({ driver, lease, target: TAB, ref: 'p1:3', value: 'weekly' })
+  await webUpload({
+    driver,
+    lease,
+    target: TAB,
+    ref: 'p1:4',
+    paths: ['/virtual/note.txt'],
+    statFile,
+  })
+  await webDownload({
+    driver,
+    lease,
+    target: TAB,
+    ref: 'p1:5',
+    directory: '/virtual/downloads',
+    statFile,
+  })
+  await webDialog({ driver, lease, target: TAB, action: 'accept' })
+
+  const browserCalls = driver.calls.filter(
+    (call) => call.tool === 'get_browser_state' || call.tool.startsWith('browser_'),
+  )
+  assert.ok(browserCalls.length > 0)
+  for (const call of browserCalls) {
+    assert.equal(typeof call.args.session, 'string', call.tool)
+    assert.ok(call.args.session, call.tool)
+  }
+  const labels = new Set(browserCalls.map((call) => call.args.session))
+  assert.equal(labels.size, 1, 'every operation reuses the binding session')
+
+  const tools = new Set(driver.calls.map((call) => call.tool))
+  for (const tool of [
+    'browser_navigate',
+    'browser_click',
+    'browser_type',
+    'browser_select',
+    'browser_set_input_files',
+    'browser_download',
+    'browser_dialog',
+  ]) {
+    assert.equal(tools.has(tool), true, tool)
+  }
 })

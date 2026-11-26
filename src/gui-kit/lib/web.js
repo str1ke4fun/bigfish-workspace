@@ -29,6 +29,7 @@
  * screenshot bytes go through the media store and are never returned inline.
  */
 
+import { randomBytes } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
 
@@ -68,6 +69,22 @@ const MAX_KNOWN_TARGETS = 128
 const knownTargets = new Map()
 
 /**
+ * Driver 0.55.0 requires an explicit `session` on every browser operation;
+ * a sessionless `get_browser_state` is refused with authorization_host_failed.
+ * Each binding gets one short label used by prepare/bind/rebind and every
+ * later browser call for that tab.
+ */
+function newSessionLabel() {
+  return `web-${randomBytes(6).toString('hex')}`
+}
+
+/** Deterministic fallback for direct module/test bindings without a label. */
+function sessionLabelFor(lease) {
+  const raw = `web-${asString(lease?.id) || 'anonymous'}`
+  return raw.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64) || 'web-anonymous'
+}
+
+/**
  * Record the app that owns a just-bound tab. Internal: called by
  * `prepareBrowser`/`bindBrowser`, and by tests that drive the module directly.
  *
@@ -75,8 +92,9 @@ const knownTargets = new Map()
  * @param {{ kind: 'tab', targetId: string, tabId: string }} target
  * @param {string} app Driver-reported browser app (may be empty → default deny).
  * @param {string} [title] Title observed at bind time (snapshot mode has none).
+ * @param {string} [session] Driver session label for this binding.
  */
-export function rememberWebTarget(lease, target, app, title = '') {
+export function rememberWebTarget(lease, target, app, title = '', session = '') {
   let key
   try {
     key = targetKey(target)
@@ -86,11 +104,13 @@ export function rememberWebTarget(lease, target, app, title = '') {
   const origins = Array.isArray(lease?.web?.origins)
     ? lease.web.origins.filter((origin) => typeof origin === 'string')
     : []
+  const label = asString(session).trim() || sessionLabelFor(lease)
   knownTargets.delete(key)
   knownTargets.set(key, {
     app: asString(app).trim(),
     title: asString(title).trim(),
     origins,
+    session: label,
     leaseId: typeof lease?.id === 'string' ? lease.id : '',
   })
   while (knownTargets.size > MAX_KNOWN_TARGETS) {
@@ -99,15 +119,31 @@ export function rememberWebTarget(lease, target, app, title = '') {
 }
 
 /**
+ * Remove every tab registration owned by a lease and return its driver session
+ * labels so the service can `end_session` them. The profile itself is not
+ * deleted (`isolated_named` persistence is intentional).
+ *
+ * @param {string} leaseId
+ * @returns {{ sessions: string[] }}
+ */
+export function takeWebTargetsForLease(leaseId) {
+  const sessions = []
+  if (typeof leaseId !== 'string' || !leaseId) return { sessions }
+  for (const [key, entry] of knownTargets) {
+    if (entry.leaseId !== leaseId) continue
+    if (entry.session && !sessions.includes(entry.session)) sessions.push(entry.session)
+    knownTargets.delete(key)
+  }
+  return { sessions }
+}
+
+/**
  * Drop every tab registration owned by a lease. Called when the lease ends so
  * a later lease cannot inherit another lease's app policy.
  * @param {string} leaseId
  */
 export function forgetWebTargetsForLease(leaseId) {
-  if (typeof leaseId !== 'string' || !leaseId) return
-  for (const [key, entry] of knownTargets) {
-    if (entry.leaseId === leaseId) knownTargets.delete(key)
-  }
+  takeWebTargetsForLease(leaseId)
 }
 
 /**
@@ -656,22 +692,26 @@ export async function prepareBrowser({
   }
 
   assertWebGrant(lease)
+  // 0.55.0 requires an explicit session on every browser operation.
+  const session = newSessionLabel()
 
   const prepared = await callBrowser(driver, 'browser_prepare', {
     allow_launch: allowLaunch === true,
     profile,
+    session,
     delivery_mode: 'background',
   }, 'WEB_BIND_FAILED')
   const preparedPayload = payloadOf(prepared)
 
   // The normal isolated flow mints ids in browser_prepare; a driver that only
   // returns the prepared window can still be read through bind mode.
-  let preparedIds = tabIdsOf(preparedPayload)
+  const preparedIds = tabIdsOf(preparedPayload)
   let statePayload
   if (preparedIds.targetId && preparedIds.tabId) {
     const state = await callBrowser(driver, 'get_browser_state', {
       target_id: preparedIds.targetId,
       tab_id: preparedIds.tabId,
+      session,
     }, 'WEB_NOT_READY')
     statePayload = payloadOf(state)
   } else {
@@ -689,6 +729,7 @@ export async function prepareBrowser({
     const state = await callBrowser(driver, 'get_browser_state', {
       pid,
       window_id: windowId,
+      session,
     }, 'WEB_NOT_READY')
     statePayload = payloadOf(state)
   }
@@ -701,7 +742,7 @@ export async function prepareBrowser({
   assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
   const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
-  rememberWebTarget(lease, target, app, titleOf(statePayload))
+  rememberWebTarget(lease, target, app, titleOf(statePayload), session)
   return targetResult(target)
 }
 
@@ -723,11 +764,13 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
   const browserPid = requirePid(pid, 'pid')
   const window = requireWindowId(windowId)
   assertWebGrant(lease)
+  const session = newSessionLabel()
 
   const prepared = await callBrowser(driver, 'browser_prepare', {
     pid: browserPid,
     window_id: window,
     strategy: { kind: 'existing_profile' },
+    session,
     allow_launch: false,
     delivery_mode: 'background',
   }, 'WEB_BIND_FAILED')
@@ -736,6 +779,7 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
   const state = await callBrowser(driver, 'get_browser_state', {
     pid: browserPid,
     window_id: window,
+    session,
   }, 'WEB_BIND_FAILED')
   const statePayload = payloadOf(state)
 
@@ -754,7 +798,7 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
     statePayload,
   )
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
-  rememberWebTarget(lease, target, app, titleOf(statePayload))
+  rememberWebTarget(lease, target, app, titleOf(statePayload), session)
   return targetResult(target)
 }
 
@@ -773,10 +817,18 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
  * @param {object} options.lease Verified lease (pass directly; never clone).
  * @param {number|string} options.pid Browser process id.
  * @param {number|string} options.windowId Browser window id.
+ * @param {{ kind: 'tab', targetId: string, tabId: string }} [options.previousTarget]
+ *   The pre-placement target; its registry entry supplies the driver session.
  * @returns {Promise<{ browserPid: number, targetId: string, tabId: string,
  *   target: object }>}
  */
-export async function rebindBrowser({ driver, lease, pid, windowId } = {}) {
+export async function rebindBrowser({
+  driver,
+  lease,
+  pid,
+  windowId,
+  previousTarget,
+} = {}) {
   if (!driver || typeof driver.call !== 'function') {
     bad('rebindBrowser requires a driver')
   }
@@ -784,9 +836,18 @@ export async function rebindBrowser({ driver, lease, pid, windowId } = {}) {
   const window = requireWindowId(windowId)
   assertWebGrant(lease)
 
+  // The driver session was created when this binding was prepared/bound; a
+  // fresh label would not authorize the same browser.
+  const previous = previousTarget ? knownWebTarget(lease, previousTarget) : null
+  const session = previous?.session || ''
+  if (!session) {
+    throw new GuiError('WEB_NOT_READY', 'browser session is not bound')
+  }
+
   const state = await callBrowser(driver, 'get_browser_state', {
     pid: browserPid,
     window_id: window,
+    session,
   }, 'WEB_NOT_READY')
   const statePayload = payloadOf(state)
   const ids = tabIdsOf(statePayload)
@@ -795,7 +856,7 @@ export async function rebindBrowser({ driver, lease, pid, windowId } = {}) {
   assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
   const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
-  rememberWebTarget(lease, target, app, titleOf(statePayload))
+  rememberWebTarget(lease, target, app, titleOf(statePayload), session)
   return targetResult(target)
 }
 
@@ -918,7 +979,7 @@ export async function browserState({
     bad('browserState with a screenshot requires media.saveImage')
   }
 
-  const args = { target_id: target.targetId, tab_id: target.tabId }
+  const args = tabArgs(target, known.session)
 
   // Observe first without pixels, so a disallowed page is never captured.
   const result = await callBrowser(driver, 'get_browser_state', args, 'WEB_NOT_READY')
@@ -969,8 +1030,12 @@ export async function browserState({
 // document has a new ref space, so callers must take a fresh `webSnapshot`
 // before clicking or typing.
 
-function tabArgs(target) {
-  return { target_id: target.targetId, tab_id: target.tabId }
+function tabArgs(target, session) {
+  return {
+    target_id: target.targetId,
+    tab_id: target.tabId,
+    ...(session ? { session } : {}),
+  }
 }
 
 function targetCopy(target) {
@@ -985,9 +1050,17 @@ function targetCopy(target) {
 }
 
 /** One state read whose URL is checked against the lease before it is used. */
-async function readTabState({ driver, lease, target, extra, fallback, allowInitial = false }) {
+async function readTabState({
+  driver,
+  lease,
+  target,
+  session,
+  extra,
+  fallback,
+  allowInitial = false,
+}) {
   const result = await callBrowser(driver, 'get_browser_state', {
-    ...tabArgs(target),
+    ...tabArgs(target, session),
     ...extra,
   }, fallback ?? 'WEB_NOT_READY')
   const state = payloadOf(result)
@@ -998,8 +1071,8 @@ async function readTabState({ driver, lease, target, extra, fallback, allowIniti
 }
 
 /** Re-check the current page origin before every action. */
-async function preflightTab({ driver, lease, target, allowInitial = false }) {
-  return readTabState({ driver, lease, target, allowInitial })
+async function preflightTab({ driver, lease, target, session, allowInitial = false }) {
+  return readTabState({ driver, lease, target, session, allowInitial })
 }
 
 /** `observe` leases may never drive web input, even outside the service. */
@@ -1024,6 +1097,7 @@ function assertWebInput(lease, target) {
   if (resolveInput(lease, known.app) !== 'allow') {
     throw new GuiError('INPUT_DENIED', 'lease does not allow input for this web app')
   }
+  return known
 }
 
 /**
@@ -1336,6 +1410,7 @@ export async function webSnapshot({
     driver,
     lease,
     target,
+    session: known.session,
     extra: args,
   })
 
@@ -1365,6 +1440,7 @@ export async function webSnapshot({
     driver,
     lease,
     target,
+    session: known.session,
     extra: { ...args, include_screenshot: true },
   })
   const buffer = imageBufferOf(shot.result, shot.state)
@@ -1418,16 +1494,27 @@ export async function webNavigate({ driver, lease, target, url } = {}) {
   // let navigation start from the browser-owned page of a fresh profile. The
   // destination above is already checked, and the post-state below is not
   // allowed the initial-page exemption.
-  await preflightTab({ driver, lease, target, allowInitial: true })
+  await preflightTab({
+    driver,
+    lease,
+    target,
+    session: known.session,
+    allowInitial: true,
+  })
 
   await callBrowser(driver, 'browser_navigate', {
-    ...tabArgs(target),
+    ...tabArgs(target, known.session),
     url: destination,
   }, 'WEB_NOT_READY')
   // The document changed even if the final state turns out to be disallowed.
   invalidateRefs(lease, target)
 
-  const { state, url: finalUrl } = await readTabState({ driver, lease, target })
+  const { state, url: finalUrl } = await readTabState({
+    driver,
+    lease,
+    target,
+    session: known.session,
+  })
   const level = effectiveDetail(lease, known.app)
   return {
     target: targetCopy(target),
@@ -1465,14 +1552,14 @@ export async function webClick({
   assertWebGrant(lease)
   assertNotObserve(lease)
   const refText = requireWebRef(ref, 'webClick')
-  assertWebInput(lease, target)
+  const known = assertWebInput(lease, target)
   checkBudget(lease, { kind: 'web.click' }, clockOf(now))
 
   return withTabClaim({ claims, lease, target }, async () => {
-    await preflightTab({ driver, lease, target })
+    await preflightTab({ driver, lease, target, session: known.session })
     assertFreshRef(lease, target, refText)
     await callBrowser(driver, 'browser_click', {
-      ...tabArgs(target),
+      ...tabArgs(target, known.session),
       ref: refText,
     }, 'CAPTURE_INVALID')
     return actionOk()
@@ -1518,14 +1605,14 @@ export async function webType({
   if (replace !== undefined && typeof replace !== 'boolean') {
     bad('replace must be a boolean')
   }
-  assertWebInput(lease, target)
+  const known = assertWebInput(lease, target)
   checkBudget(lease, { kind: 'web.type', text }, clockOf(now))
 
-  const args = { ...tabArgs(target), ref: refText, text }
+  const args = { ...tabArgs(target, known.session), ref: refText, text }
   if (typeof replace === 'boolean') args.replace = replace
 
   return withTabClaim({ claims, lease, target }, async () => {
-    await preflightTab({ driver, lease, target })
+    await preflightTab({ driver, lease, target, session: known.session })
     assertFreshRef(lease, target, refText)
     await callBrowser(driver, 'browser_type', args, 'CAPTURE_INVALID')
     return actionOk()
@@ -1565,14 +1652,14 @@ export async function webSelect({
   if (looksLikeSecret(value).hit) {
     throw new GuiError('INPUT_DENIED', 'webSelect refuses credential-shaped text')
   }
-  assertWebInput(lease, target)
+  const known = assertWebInput(lease, target)
   checkBudget(lease, { kind: 'web.select' }, clockOf(now))
 
   return withTabClaim({ claims, lease, target }, async () => {
-    await preflightTab({ driver, lease, target })
+    await preflightTab({ driver, lease, target, session: known.session })
     assertFreshRef(lease, target, refText)
     await callBrowser(driver, 'browser_select', {
-      ...tabArgs(target),
+      ...tabArgs(target, known.session),
       ref: refText,
       value,
     }, 'CAPTURE_INVALID')
@@ -1619,15 +1706,15 @@ export async function webUpload({
   assertWebGrant(lease)
   assertNotObserve(lease)
   const refText = requireWebRef(ref, 'webUpload')
-  assertWebInput(lease, target)
+  const known = assertWebInput(lease, target)
   checkBudget(lease, { kind: 'web.upload' }, clockOf(now))
   const files = await requireExistingFiles(paths, { hostPath, statFile })
 
   return withTabClaim({ claims, lease, target }, async () => {
-    await preflightTab({ driver, lease, target })
+    await preflightTab({ driver, lease, target, session: known.session })
     assertFreshRef(lease, target, refText)
     await callBrowser(driver, 'browser_set_input_files', {
-      ...tabArgs(target),
+      ...tabArgs(target, known.session),
       ref: refText,
       paths: files,
     }, 'CAPTURE_INVALID')
@@ -1665,13 +1752,14 @@ export async function webDownload({
   }
   requireTabTarget(target)
   assertWebGrant(lease)
+  const known = requireKnownWebTarget(lease, target)
   const refText = requireWebRef(ref, 'webDownload')
   const targetDirectory = await requireExistingDirectory(directory, { hostPath, statFile })
 
-  await preflightTab({ driver, lease, target })
+  await preflightTab({ driver, lease, target, session: known.session })
   assertFreshRef(lease, target, refText)
   const result = await callBrowser(driver, 'browser_download', {
-    ...tabArgs(target),
+    ...tabArgs(target, known.session),
     ref: refText,
     directory: targetDirectory,
   }, 'CAPTURE_INVALID')
@@ -1713,13 +1801,13 @@ export async function webDialog({
   if (!DIALOG_ACTIONS.has(normalized)) {
     bad('webDialog action must be accept or dismiss')
   }
-  assertWebInput(lease, target)
+  const known = assertWebInput(lease, target)
   checkBudget(lease, { kind: 'web.dialog' }, clockOf(now))
 
   return withTabClaim({ claims, lease, target }, async () => {
-    await preflightTab({ driver, lease, target })
+    await preflightTab({ driver, lease, target, session: known.session })
     await callBrowser(driver, 'browser_dialog', {
-      ...tabArgs(target),
+      ...tabArgs(target, known.session),
       action: normalized,
     }, 'CAPTURE_INVALID')
     return actionOk()

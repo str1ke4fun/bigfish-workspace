@@ -18,6 +18,7 @@ import { createCapabilities, isObserveForbiddenCapability } from '../lib/capabil
 import { createPaths } from '../lib/config.js'
 import { GuiError } from '../lib/errors.js'
 import { createFrames } from '../lib/frames.js'
+import { rememberWebTarget } from '../lib/web.js'
 import { ownsTarget, releaseOwned } from '../lib/workspace.js'
 
 const WINDOW = {
@@ -508,6 +509,47 @@ test('disposing the service releases workspace ownership', async (t) => {
 
   svc.dispose()
   assert.equal(ownsTarget(lease.id, out.target), false)
+})
+
+test('lease end and dispose end the browser sessions owned by the lease', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const first = await svc.mintLease(MANAGED)
+  rememberWebTarget(
+    first.lease,
+    { kind: 'tab', browserPid: 42, targetId: 'T-end', tabId: 'tab-end' },
+    'Code',
+    '',
+    'web-end-session',
+  )
+  assert.equal(svc.revokeLease(first.lease.id), true)
+  assert.equal(
+    driver.calls.some(
+      (call) => call.tool === 'end_session' && call.args.session === 'web-end-session',
+    ),
+    true,
+    'revoking a lease ends its browser session',
+  )
+
+  const second = await svc.mintLease(MANAGED)
+  rememberWebTarget(
+    second.lease,
+    { kind: 'tab', browserPid: 42, targetId: 'T-dispose', tabId: 'tab-dispose' },
+    'Code',
+    '',
+    'web-dispose-session',
+  )
+  svc.dispose()
+  assert.equal(
+    driver.calls.some(
+      (call) => call.tool === 'end_session' && call.args.session === 'web-dispose-session',
+    ),
+    true,
+    'disposing the service ends its browser sessions',
+  )
 })
 
 test('a workspace launch timeout does not invalidate leases', async (t) => {

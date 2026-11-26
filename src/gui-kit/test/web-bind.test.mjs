@@ -132,6 +132,13 @@ function fakeDriver({
       if (tool === 'list_windows') {
         return { structuredContent: { windows: clone(windows) } }
       }
+      // Driver 0.55.0 refuses browser operations without an explicit session.
+      if (!args.session) {
+        return {
+          isError: true,
+          structuredContent: { error_code: 'authorization_host_failed' },
+        }
+      }
       if (tool === 'browser_prepare') {
         return typeof prepare === 'function' ? prepare(tool, args) : clone(prepare)
       }
@@ -142,6 +149,14 @@ function fakeDriver({
     },
   }
   return driver
+}
+
+/** Assert the browser args minus the session, and that the session is set. */
+function assertSessionArgs(actual, expected) {
+  assert.equal(typeof actual.session, 'string')
+  assert.ok(actual.session, 'browser calls must carry a session')
+  const { session, ...rest } = actual
+  assert.deepEqual(rest, expected)
 }
 
 function errorResult(code) {
@@ -175,13 +190,15 @@ test('isolated_named launches and returns a tab target', async () => {
   assert.equal(targetKey(r.target), 't:T-1:tab-9')
 
   const [prepare] = callsOf(driver, 'browser_prepare')
-  assert.deepEqual(prepare.args, {
+  assertSessionArgs(prepare.args, {
     allow_launch: true,
     profile: { mode: 'isolated_named', name: 'saas' },
     delivery_mode: 'background',
   })
   const [state] = callsOf(driver, 'get_browser_state')
-  assert.deepEqual(state.args, { target_id: 'T-1', tab_id: 'tab-9' })
+  assertSessionArgs(state.args, { target_id: 'T-1', tab_id: 'tab-9' })
+  // Prepare and its first state read share one driver session.
+  assert.equal(prepare.args.session, state.args.session)
 })
 
 test('isolated_new omits the name and defaults allow_launch to false', async () => {
@@ -289,7 +306,12 @@ test('a prepare result without tab ids falls back to bind-mode state', async () 
   const driver = fakeDriver({
     prepare: { structuredContent: { browser_pid: 9, window_id: 88 } },
     state: (tool, args) => {
-      assert.deepEqual(args, { pid: 9, window_id: 88 })
+      assert.equal(typeof args.session, 'string')
+      assert.ok(args.session)
+      assert.deepEqual(
+        { pid: args.pid, window_id: args.window_id },
+        { pid: 9, window_id: 88 },
+      )
       return {
         structuredContent: {
           browser_pid: 9,
@@ -302,7 +324,7 @@ test('a prepare result without tab ids falls back to bind-mode state', async () 
   })
   const r = await prepareBrowser({ driver, lease: webLease(), mode: 'isolated_new', allowLaunch: true })
   assert.deepEqual(r.target, { kind: 'tab', browserPid: 9, targetId: 'T-9', tabId: 'tab-88' })
-  assert.deepEqual(callsOf(driver, 'get_browser_state')[0].args, { pid: 9, window_id: 88 })
+  assertSessionArgs(callsOf(driver, 'get_browser_state')[0].args, { pid: 9, window_id: 88 })
 })
 
 test('a tab origin outside lease.web.origins is ORIGIN_NOT_ALLOWED', async () => {
@@ -382,7 +404,7 @@ test('existing-profile bind uses pid/window_id and mints ids from the state', as
   assert.equal(targetKey(r.target), 't:T-2:tab-3')
 
   const [prepare] = callsOf(driver, 'browser_prepare')
-  assert.deepEqual(prepare.args, {
+  assertSessionArgs(prepare.args, {
     pid: 555,
     window_id: 20,
     strategy: { kind: 'existing_profile' },
@@ -390,7 +412,8 @@ test('existing-profile bind uses pid/window_id and mints ids from the state', as
     delivery_mode: 'background',
   })
   const [state] = callsOf(driver, 'get_browser_state')
-  assert.deepEqual(state.args, { pid: 555, window_id: 20 })
+  assertSessionArgs(state.args, { pid: 555, window_id: 20 })
+  assert.equal(prepare.args.session, state.args.session)
 })
 
 test('bind refuses an origin outside the lease allowlist', async () => {
@@ -531,7 +554,7 @@ test('web state reads the tab by target_id/tab_id and never returns profile data
 
   assert.deepEqual(out, { url: ALLOWED, title: 'Dashboard' })
   const [state] = callsOf(driver, 'get_browser_state')
-  assert.deepEqual(state.args, { target_id: 'T-1', tab_id: 'tab-9' })
+  assertSessionArgs(state.args, { target_id: 'T-1', tab_id: 'tab-9' })
 
   const text = JSON.stringify(out)
   assert.equal(text.includes('secret-cookie'), false)
@@ -762,7 +785,9 @@ test('0.55.0 prepare uses prepared_pid and resolves the window through list_wind
   assert.equal(r.tabId, 'tab-1', 'tab_id comes from tabs[active]')
   assert.equal(targetKey(r.target), 't:bt-1:tab-1')
   const bind = callsOf(driver, 'get_browser_state').find((call) => call.args.window_id !== undefined)
-  assert.deepEqual(bind.args, { pid: 4888, window_id: 73564 })
+  assertSessionArgs(bind.args, { pid: 4888, window_id: 73564 })
+  // browser_prepare and the follow-up state read share the session.
+  assert.equal(callsOf(driver, 'browser_prepare')[0].args.session, bind.args.session)
 })
 
 test('0.55.0 bind reads target/tab ids from tabs[] and keeps the tab title', async () => {
@@ -777,6 +802,13 @@ test('0.55.0 bind reads target/tab ids from tabs[] and keeps the tab title', asy
   assert.equal(r.browserPid, 4888)
   assert.equal(r.targetId, 'bt-1')
   assert.equal(r.tabId, 'tab-1')
+  const labels = new Set(
+    driver.calls
+      .filter((call) => call.tool === 'browser_prepare' || call.tool === 'get_browser_state')
+      .map((call) => call.args.session),
+  )
+  assert.equal(labels.size, 1)
+  assert.ok([...labels][0], 'bind uses one explicit driver session')
 
   // Snapshot mode has no title; the bind-time tab title is carried instead.
   const state = await browserState({
@@ -854,7 +886,7 @@ test('capability registry exposes web.prepare/bind/state as non-input', async ()
     webLease(),
   )
   assert.equal(bound.targetId, 'T-2')
-  assert.deepEqual(callsOf(bindDriver, 'browser_prepare')[0].args, {
+  assertSessionArgs(callsOf(bindDriver, 'browser_prepare')[0].args, {
     pid: 555,
     window_id: 20,
     strategy: { kind: 'existing_profile' },
@@ -865,7 +897,7 @@ test('capability registry exposes web.prepare/bind/state as non-input', async ()
   const bindTarget = { kind: 'tab', browserPid: 555, targetId: 'T-2', tabId: 'tab-3' }
   const state = await bindMap.get('web.state')({ target: bindTarget }, webLease())
   assert.equal(state.url, ALLOWED)
-  assert.deepEqual(
+  assertSessionArgs(
     callsOf(bindDriver, 'get_browser_state').at(-1).args,
     { target_id: 'T-2', tab_id: 'tab-3' },
   )

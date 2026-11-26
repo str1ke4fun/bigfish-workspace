@@ -158,9 +158,17 @@ function fakeDriver({
             },
           }
         case 'browser_prepare':
-          return clone(prepare)
         case 'get_browser_state':
-          return clone(framed && stateAfterFrame !== null ? stateAfterFrame : state)
+          // Driver 0.55.0 refuses browser operations without an explicit session.
+          if (!args.session) {
+            return {
+              isError: true,
+              structuredContent: { error_code: 'authorization_host_failed' },
+            }
+          }
+          return tool === 'browser_prepare'
+            ? clone(prepare)
+            : clone(framed && stateAfterFrame !== null ? stateAfterFrame : state)
         case 'start_session':
         case 'end_session':
         case 'start_recording':
@@ -737,11 +745,17 @@ test('openBrowser composes prepareBrowser and place on the chosen display', asyn
   assert.equal(out.placed, true)
 
   const [prepare] = callsOf(driver, 'browser_prepare')
-  assert.deepEqual(prepare.args, {
-    allow_launch: true,
-    profile: { mode: 'isolated_named', name: 'saas' },
-    delivery_mode: 'background',
-  })
+  assert.equal(typeof prepare.args.session, 'string')
+  assert.ok(prepare.args.session)
+  assert.deepEqual(
+    { ...prepare.args, session: undefined },
+    {
+      allow_launch: true,
+      profile: { mode: 'isolated_named', name: 'saas' },
+      delivery_mode: 'background',
+      session: undefined,
+    },
+  )
 
   const [frame] = callsOf(driver, 'set_window_frame')
   assert.deepEqual(frame.args, {
@@ -794,6 +808,15 @@ test('openBrowser re-binds after placement remints CDP ids and replaces the regi
   const stale = { kind: 'tab', browserPid: 4242, targetId: 'T-1', tabId: 'tab-9' }
   assert.equal(ownsTarget(lease.id, stale), false)
   assert.equal(ownsTarget(lease.id, out.target), true)
+
+  // Prepare and the post-placement re-bind use the same driver session.
+  const labels = new Set(
+    driver.calls
+      .filter((call) => call.tool === 'browser_prepare' || call.tool === 'get_browser_state')
+      .map((call) => call.args.session),
+  )
+  assert.equal(labels.size, 1)
+  assert.ok([...labels][0])
 
   // The registry holds the fresh key; a snapshot through the returned target
   // resolves policy (the stale key would be WEB_NOT_READY).

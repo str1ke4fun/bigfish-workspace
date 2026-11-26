@@ -872,6 +872,7 @@ export async function openBrowser({ driver, lease, mode, name, display } = {}) {
           lease,
           pid: prepared.browserPid,
           windowId: window.windowId,
+          previousTarget: prepared.target,
         })
         if (targetKey(fresh.target) !== oldKey) {
           forgetWebTarget(lease, prepared.target)

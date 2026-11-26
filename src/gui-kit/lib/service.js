@@ -32,7 +32,7 @@ import { createFrames } from './frames.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
-import { forgetWebTargetsForLease } from './web.js'
+import { takeWebTargetsForLease } from './web.js'
 import { releaseOwned, takeRecordingOwner } from './workspace.js'
 
 const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
@@ -162,6 +162,28 @@ export function createService({
     }
   }
 
+  /**
+   * Drop this lease's browser bindings and end each driver session they used.
+   * Driver 0.55.0 requires an explicit session for browser operations; ending
+   * it keeps an `isolated_new` browser from outliving its lease. The profile
+   * itself persists (`isolated_named` reuse is intentional). Fire-and-forget:
+   * lease hooks are synchronous and connection teardown also ends sessions.
+   */
+  function endBrowserSessionsForLease(leaseId) {
+    const { sessions } = takeWebTargetsForLease(leaseId)
+    if (sessions.length === 0) return
+    const active = driver
+    if (!active || typeof active.call !== 'function') return
+    for (const session of sessions) {
+      try {
+        const pending = active.call('end_session', { session })
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+      } catch {
+        // Best effort; never break lease revocation.
+      }
+    }
+  }
+
   /** Stop every frame stream owned by this lease (idempotent, best effort). */
   function stopFramesForLease(leaseId) {
     if (!frames || typeof frames.stopAllForLease !== 'function') return
@@ -240,11 +262,11 @@ export function createService({
     } catch {
       // Recording cleanup is best effort; it must never break revocation.
     }
-    // Tab bindings and capture ownership must not outlive the authorization.
+    // Browser sessions and tab bindings must not outlive the authorization.
     try {
-      forgetWebTargetsForLease(lease.id)
+      endBrowserSessionsForLease(lease.id)
     } catch {
-      // Registry cleanup is best effort.
+      // Session/registry cleanup is best effort.
     }
     try {
       forgetCapturesForLease(lease.id)
@@ -685,10 +707,14 @@ export function createService({
     disposed = true
     stopMediaSweep()
     const current = driver
-    // Stop recordings while the driver connection is still alive. The calls are
-    // fire-and-forget; connection teardown also stops recording.
+    // Stop recordings and end browser sessions while the driver connection is
+    // still alive. The calls are fire-and-forget; connection teardown also
+    // stops recording and ends sessions.
     try {
-      for (const lease of leases.list()) stopRecordingForLease(lease.id)
+      for (const lease of leases.list()) {
+        stopRecordingForLease(lease.id)
+        endBrowserSessionsForLease(lease.id)
+      }
     } catch {
       // Shutdown cleanup is best effort.
     }
@@ -708,7 +734,6 @@ export function createService({
     try {
       for (const lease of leases.list()) {
         releaseOwned(lease.id)
-        forgetWebTargetsForLease(lease.id)
         forgetCapturesForLease(lease.id)
       }
     } catch {
