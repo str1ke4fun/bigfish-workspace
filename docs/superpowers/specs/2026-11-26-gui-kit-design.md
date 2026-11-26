@@ -279,6 +279,10 @@ frames.stop({ framesId })
 | `DRIVER_NOT_CONNECTED` | 驱动未连接/正在启动（503，可重试） |
 | `TOOL_NOT_ALLOWED` | 调用不在驱动工具白名单里的工具（400） |
 | `UNKNOWN_CAPABILITY` | `/call` 的能力名不存在（404） |
+| `CONTROL_DENIED` | 控制面 token 缺失/错误（403） |
+| `NOT_FOUND` | 路由不存在（404） |
+| `INTERNAL` | 未预期错误（500） |
+| `GUI_KIT_UNAVAILABLE` | gui-kit 服务不可达（503，可重试） |
 | `WEB_NOT_READY` / `WEB_BIND_FAILED` | CDP 未绑定/绑定失败 |
 | `NO_NEW_FRAME` / `WATCH_NOT_FOUND` | 帧流 |
 
