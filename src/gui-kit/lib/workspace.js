@@ -261,42 +261,51 @@ function windowsFromResult(result) {
   return []
 }
 
-/**
- * Pick the launched window out of a `launch_app` payload. The driver returns a
- * `windows` array in the same shape `list_windows` uses; a single `window`
- * object or a bare row is also accepted for older transports.
- *
- * A launched pid is required: without it the payload is ambiguous and this
- * returns null rather than claiming an unrelated on-screen window.
- */
-function windowTargetOf(payload, preferredPid = 0) {
-  if (!preferredPid) return null
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
-  let rows = []
-  if (Array.isArray(payload.windows)) rows = payload.windows
-  else if (payload.window && typeof payload.window === 'object') rows = [payload.window]
-  else if (!isMissing(payload.window_id) || !isMissing(payload.windowId)) rows = [payload]
-
-  const candidates = []
-  for (const row of rows) {
-    const window = normalizeWindow(row)
-    if (!window.pid || isMissing(window.windowId)) continue
-    candidates.push(window)
-  }
-  const matches = candidates.filter(
-    (window) => Number(window.pid) === Number(preferredPid),
-  )
-  if (matches.length === 0) return null
-  return matches.find((window) => window.onScreen && !window.minimized) ?? matches[0]
+/** App name comparison: case-insensitive, trailing `.exe` stripped. */
+function normalizeAppForMatch(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/\.exe$/, '')
 }
 
-/** One window of the requested pid from a `list_windows` result. */
-function windowFromList(result, pid) {
-  const candidates = windowsFromResult(result)
+/** Stable `pid:windowId` identity; '' when either part is missing. */
+function windowKeyOf(window) {
+  if (!window?.pid || isMissing(window.windowId)) return ''
+  return `${window.pid}:${window.windowId}`
+}
+
+/** Raw window rows a `launch_app` payload may carry. */
+function launchRows(payload) {
+  if (Array.isArray(payload)) return payload
+  if (!payload || typeof payload !== 'object') return []
+  if (Array.isArray(payload.windows)) return payload.windows
+  if (payload.window && typeof payload.window === 'object') return [payload.window]
+  if (!isMissing(payload.window_id) || !isMissing(payload.windowId)) return [payload]
+  return []
+}
+
+/**
+ * Pick the window that appeared because of this launch.
+ *
+ * Win11 packaged apps can route activation into an existing process, so the
+ * returned pid does not own the new window: identity must come from the
+ * pre/post `list_windows` diff, not from `launch_app`'s pid. A candidate must
+ * be absent from the pre-launch set and its app must match the requested app.
+ * The launched pid only breaks ties when several new windows match.
+ */
+function newLaunchWindow(rows, beforeKeys, requestedApp, preferredPid) {
+  const wantedApp = normalizeAppForMatch(requestedApp)
+  if (!wantedApp) return null
+  const candidates = rows
     .map(normalizeWindow)
-    .filter((window) => window.pid && !isMissing(window.windowId))
-    .filter((window) => Number(window.pid) === Number(pid))
-  return candidates.find((window) => window.onScreen && !window.minimized) ?? candidates[0] ?? null
+    .filter((window) => {
+      const key = windowKeyOf(window)
+      return key && !beforeKeys.has(key)
+    })
+    .filter((window) => normalizeAppForMatch(window.app) === wantedApp)
+  if (candidates.length === 0) return null
+  const preferred = candidates.find(
+    (window) => Number(window.pid) === Number(preferredPid),
+  )
+  return preferred ?? candidates[0]
 }
 
 /** The browser's main window: on-screen and restored first, then any. */
@@ -523,9 +532,12 @@ export function takeRecordingOwner(leaseId) {
  * a caller can pass `app:'notepad.exe'` together with a Notepad AUMID. When no
  * explicit selector is given, `app` is forwarded as `name` (legacy behavior).
  *
- * Packaged activation is asynchronous: the driver may return a pid with
- * `windows: []` before the window exists. This polls `list_windows({pid})` for
- * up to `windowTimeoutMs` (default 3 s) and only then fails.
+ * Packaged activation is asynchronous, and Win11 packaged apps may route
+ * activation into an existing process: `launch_app`'s pid can be unrelated to
+ * the new window's pid. The launched window is therefore identified by a
+ * pre/post `list_windows` diff (new `pid:windowId` whose app matches the
+ * requested app), with the returned pid only breaking ties. This polls for up
+ * to `windowTimeoutMs` (default 5 s) and only then fails.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
@@ -559,7 +571,7 @@ export async function launch({
   minimize,
   now = Date.now,
   sleep = defaultSleep,
-  windowTimeoutMs = 3000,
+  windowTimeoutMs = 5000,
   pollIntervalMs = 100,
 } = {}) {
   requireDriver(driver, 'launch')
@@ -616,16 +628,26 @@ export async function launch({
   if (extraArguments.length > 0) callArgs.additional_arguments = extraArguments
   if (minimize === true) callArgs.start_minimized = true
 
+  // Identity of the launched window comes from the pre/post diff. Win11
+  // packaged activation can land in an existing process, so `launch_app`'s pid
+  // is only a tie-breaker, never the lookup key.
+  const before = await callTool(driver, 'list_windows', { on_screen_only: false }, 'INTERNAL')
+  const beforeKeys = new Set(
+    windowsFromResult(before)
+      .map(normalizeWindow)
+      .map(windowKeyOf)
+      .filter(Boolean),
+  )
+
   const result = await callTool(driver, 'launch_app', callArgs, 'INTERNAL')
   const payload = payloadOf(result)
   const launchedPid = positiveInt(payload.pid)
-  let window = windowTargetOf(payload, launchedPid)
-  if (!window && launchedPid) {
-    // Packaged activation returns the pid before the window. Poll for a short,
-    // bounded period instead of returning an unusable target.
+  let window = newLaunchWindow(launchRows(payload), beforeKeys, subject, launchedPid)
+
+  if (!window) {
     const timeout = Number.isFinite(windowTimeoutMs) && windowTimeoutMs >= 0
       ? windowTimeoutMs
-      : 3000
+      : 5000
     const interval = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0
       ? pollIntervalMs
       : 100
@@ -633,8 +655,8 @@ export async function launch({
     const deadline = Number.isFinite(startedAt) ? startedAt + timeout : Number.NaN
     const maxPolls = Math.max(1, Math.ceil(timeout / interval) + 1)
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      const listed = await callTool(driver, 'list_windows', { pid: launchedPid }, 'INTERNAL')
-      window = windowFromList(listed, launchedPid)
+      const listed = await callTool(driver, 'list_windows', { on_screen_only: false }, 'INTERNAL')
+      window = newLaunchWindow(windowsFromResult(listed), beforeKeys, subject, launchedPid)
       if (window) break
       const current = Number(now())
       if (Number.isFinite(deadline) && Number.isFinite(current) && current >= deadline) break
@@ -645,11 +667,16 @@ export async function launch({
   if (!window) {
     // The app may have launched successfully; there is simply no window to own
     // or return. CAPTURE_INVALID says "unusable launch result" without implying
-    // the window disappeared; the pid makes the report actionable.
-    const message = launchedPid
-      ? `launch succeeded but no window appeared for pid ${launchedPid}`
-      : 'launch succeeded but reported no window'
-    throw new GuiError('CAPTURE_INVALID', message)
+    // the window disappeared; the pid and app make the report actionable.
+    throw new GuiError(
+      'CAPTURE_INVALID',
+      `launch succeeded but no new ${subject} window appeared (pid ${launchedPid || 'unknown'})`,
+    )
+  }
+  // The caller's `app` passed the lease check above; the window the driver
+  // actually produced must be allowed too.
+  if (!isAppAllowed(window.app, lease.apps)) {
+    throw new GuiError('APP_NOT_ALLOWED', `launched window app not allowed: ${window.app}`)
   }
 
   rememberOwned(lease, window)

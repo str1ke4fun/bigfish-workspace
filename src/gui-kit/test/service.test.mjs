@@ -30,6 +30,8 @@ const WINDOW = {
 }
 
 const TARGET = { kind: 'window', pid: 42, windowId: 'w1' }
+// Launch creates a *new* window; identity is the pre/post diff, not the pid.
+const LAUNCHED_WINDOW = { ...WINDOW, window_id: 'w2' }
 
 const MANAGED = {
   mode: 'managed',
@@ -119,6 +121,7 @@ function fakeDriver({
   frameResult = null,
 } = {}) {
   let connected = false
+  let launched = false
   const calls = []
   const driver = {
     calls,
@@ -136,15 +139,20 @@ function fakeDriver({
       }
       switch (tool) {
         case 'list_windows':
-          return { structuredContent: { windows: [WINDOW] } }
+          return {
+            structuredContent: {
+              windows: launched ? [WINDOW, LAUNCHED_WINDOW] : [WINDOW],
+            },
+          }
         case 'launch_app':
+          launched = true
           if (launchResult) return launchResult
           return {
             structuredContent: {
               pid: WINDOW.pid,
               name: args.name,
               active: false,
-              windows: [WINDOW],
+              windows: [LAUNCHED_WINDOW],
             },
           }
         case 'set_window_frame':

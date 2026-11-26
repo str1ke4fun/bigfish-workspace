@@ -23,6 +23,15 @@ import {
 const ALLOWED = 'https://app.example.com/dashboard'
 const NOTEPAD_AUMID = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
 const NOTEPAD_PATH = 'C:\\Windows\\System32\\notepad.exe'
+const NOTEPAD_WIN = {
+  window_id: 66,
+  pid: 42,
+  app_name: 'notepad.exe',
+  title: 'Untitled - Notepad',
+  bounds: { x: 0, y: 0, width: 800, height: 600 },
+  is_on_screen: true,
+  minimized: false,
+}
 
 const CODE = {
   window_id: 55,
@@ -93,12 +102,15 @@ function fakeDriver({
   launchPid = 42,
   launchResult = null,
   listSequence = null,
+  preLaunchWindows = null,
+  postLaunchWindows = null,
   setFrame = null,
   prepare = PREPARE,
   state = BROWSER_STATE,
 } = {}) {
   const calls = []
   let listIndex = 0
+  let launched = false
   const driver = {
     calls,
     async call(tool, args = {}) {
@@ -110,13 +122,17 @@ function fakeDriver({
             listIndex += 1
             return { structuredContent: { windows: clone(scripted) } }
           }
-          let rows = clone(windows)
+          let rows
+          if (launched && postLaunchWindows !== null) rows = clone(postLaunchWindows)
+          else if (!launched && preLaunchWindows !== null) rows = clone(preLaunchWindows)
+          else rows = clone(windows)
           if (typeof args.pid === 'number') {
             rows = rows.filter((row) => Number(row.pid) === args.pid)
           }
           return { structuredContent: { windows: rows } }
         }
         case 'launch_app':
+          launched = true
           if (launchResult) return clone(launchResult)
           return {
             structuredContent: {
@@ -161,7 +177,7 @@ function callsOf(driver, tool) {
 /* -------------------------------------------------------------------- launch */
 
 test('launch passes minimize/args and returns an owned window target', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [] })
   const lease = wsLease()
 
   const out = await launch({
@@ -192,7 +208,7 @@ test('launch passes minimize/args and returns an owned window target', async () 
 })
 
 test('launch omits start_minimized unless requested and refuses unallowed apps', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [] })
   const lease = wsLease()
   await launch({ driver, lease, app: 'Code' })
 
@@ -209,27 +225,106 @@ test('launch omits start_minimized unless requested and refuses unallowed apps',
   assert.equal(driver.calls.length, before, 'denied launch must not reach the driver')
 })
 
-test('launch resolves the window through list_windows when no window is reported yet', async () => {
-  const driver = fakeDriver({ windows: [CODE], launchWindows: [], launchPid: 42 })
+test('launch polls list_windows when no window is reported yet', async () => {
+  const driver = fakeDriver({
+    preLaunchWindows: [],
+    launchWindows: [],
+    postLaunchWindows: [CODE],
+    launchPid: 42,
+  })
   const lease = wsLease()
 
   const out = await launch({ driver, lease, app: 'Code' })
   assert.equal(targetKey(out.target), 'w:42:55')
   const list = callsOf(driver, 'list_windows').at(-1)
-  assert.deepEqual(list.args, { pid: 42 })
+  assert.deepEqual(list.args, { on_screen_only: false })
 })
 
-test('launch without a launched pid never claims an unrelated window', async () => {
-  // The payload has a window row but no pid: its identity is ambiguous.
-  const driver = fakeDriver({ windows: [CODE], launchWindows: [CODE], launchPid: 0 })
+test('launch never claims a pre-existing window even without a launched pid', async () => {
+  // The only window matching the app existed before the launch, so it is not
+  // the launched window regardless of the pid in the payload.
+  const driver = fakeDriver({
+    preLaunchWindows: [CODE],
+    windows: [CODE],
+    launchWindows: [CODE],
+    launchPid: 0,
+    now: () => 0,
+    windowTimeoutMs: 0,
+  })
   const lease = wsLease()
 
   await assert.rejects(
     () => launch({ driver, lease, app: 'Code' }),
-    (err) => err.code === 'CAPTURE_INVALID',
+    (err) => err.code === 'CAPTURE_INVALID' && /no new Code window/.test(err.message),
   )
   assert.equal(ownsTarget(lease.id, { kind: 'window', pid: 42, windowId: 55 }), false)
   assert.equal(callsOf(driver, 'set_window_frame').length, 0)
+})
+
+test('launch finds a new window owned by a pre-existing process, not the launched pid', async () => {
+  // Win11 Notepad routes packaged activation into the existing Notepad process:
+  // launch reports pid 24328, but the new window belongs to pid 55580.
+  const existing = { ...NOTEPAD_WIN, window_id: 1, pid: 55580 }
+  const fresh = { ...NOTEPAD_WIN, window_id: 2, pid: 55580 }
+  const driver = fakeDriver({
+    windows: [existing],
+    launchWindows: [],
+    launchPid: 24328,
+    listSequence: [[existing], [existing, fresh]],
+  })
+  const notepadLease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
+
+  const out = await launch({
+    driver,
+    lease: notepadLease,
+    app: 'notepad.exe',
+    aumid: NOTEPAD_AUMID,
+  })
+  assert.equal(targetKey(out.target), 'w:55580:2')
+})
+
+test('launch prefers the returned pid when several new windows match', async () => {
+  const foreignNew = { ...NOTEPAD_WIN, window_id: 3, pid: 55580 }
+  const launchedNew = { ...NOTEPAD_WIN, window_id: 4, pid: 24328 }
+  const driver = fakeDriver({
+    preLaunchWindows: [],
+    launchWindows: [foreignNew, launchedNew],
+    launchPid: 24328,
+  })
+  const notepadLease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
+
+  const out = await launch({
+    driver,
+    lease: notepadLease,
+    app: 'notepad.exe',
+    aumid: NOTEPAD_AUMID,
+  })
+  assert.equal(targetKey(out.target), 'w:24328:4')
+})
+
+test('launch ignores a new window from a different app', async () => {
+  const chrome = { ...CODE, window_id: 77, pid: 777, app_name: 'chrome.exe' }
+  const driver = fakeDriver({
+    preLaunchWindows: [],
+    launchWindows: [],
+    listSequence: [[], [chrome]],
+    launchPid: 24328,
+  })
+  const notepadLease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
+
+  await assert.rejects(
+    () => launch({
+      driver,
+      lease: notepadLease,
+      app: 'notepad.exe',
+      aumid: NOTEPAD_AUMID,
+      now: () => 0,
+      windowTimeoutMs: 0,
+    }),
+    (err) => err.code === 'CAPTURE_INVALID'
+      && /no new notepad\.exe window/.test(err.message)
+      && /pid 24328/.test(err.message),
+  )
 })
 
 test('a launch timeout is a non-fatal WEB_NOT_READY, not DRIVER_EXIT', async () => {
@@ -282,7 +377,7 @@ test('launch forwards an AUMID (or bundleId) with app kept as the policy subject
   const notepadLease = { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } }
 
   for (const extra of [{ aumid: NOTEPAD_AUMID }, { bundleId: NOTEPAD_AUMID }]) {
-    const driver = fakeDriver()
+    const driver = fakeDriver({ preLaunchWindows: [], launchWindows: [NOTEPAD_WIN] })
     const out = await launch({
       driver,
       lease: notepadLease,
@@ -307,7 +402,7 @@ test('launch forwards an AUMID (or bundleId) with app kept as the policy subject
 })
 
 test('launch forwards path and derives the policy subject from its basename', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [], launchWindows: [NOTEPAD_WIN] })
   const out = await launch({
     driver,
     lease: { ...wsLease(), apps: { allow: ['notepad.exe'], deny: [] } },
@@ -331,7 +426,7 @@ test('launch polls list_windows for an asynchronously created packaged window', 
   const driver = fakeDriver({
     launchWindows: [],
     launchPid: 42,
-    listSequence: [[], [CODE]],
+    listSequence: [[], [NOTEPAD_WIN]],
   })
   let clock = 0
   const sleep = async (ms) => { clock += ms }
@@ -347,16 +442,16 @@ test('launch polls list_windows for an asynchronously created packaged window', 
     pollIntervalMs: 100,
   })
 
-  assert.equal(targetKey(out.target), 'w:42:55')
+  assert.equal(targetKey(out.target), 'w:42:66')
   assert.equal(callsOf(driver, 'list_windows').length, 2)
-  assert.deepEqual(callsOf(driver, 'list_windows')[0].args, { pid: 42 })
+  assert.deepEqual(callsOf(driver, 'list_windows')[0].args, { on_screen_only: false })
 })
 
-test('launch fails with the pid when no window ever appears', async () => {
+test('launch fails with the pid and app when no new window ever appears', async () => {
   const driver = fakeDriver({
     launchWindows: [],
-    launchPid: 42,
-    listSequence: [[]],
+    launchPid: 24328,
+    listSequence: [[], []],
   })
   await assert.rejects(
     () => launch({
@@ -367,9 +462,12 @@ test('launch fails with the pid when no window ever appears', async () => {
       now: () => 0,
       windowTimeoutMs: 0,
     }),
-    (err) => err.code === 'CAPTURE_INVALID' && /pid 42/.test(err.message),
+    (err) => err.code === 'CAPTURE_INVALID'
+      && /pid 24328/.test(err.message)
+      && /notepad\.exe/.test(err.message),
   )
-  assert.equal(callsOf(driver, 'list_windows').length, 1)
+  // Pre-launch snapshot + one post-launch poll.
+  assert.equal(callsOf(driver, 'list_windows').length, 2)
 })
 
 test('launch rejects ambiguous selectors before driver traffic', async () => {
@@ -585,7 +683,7 @@ test('close rejects malformed targets', async () => {
 })
 
 test('close reports the ownership-only limitation', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [] })
   const lease = wsLease()
   const out = await launch({ driver, lease, app: 'Code' })
 
@@ -602,7 +700,7 @@ test('close reports the ownership-only limitation', async () => {
 })
 
 test('releaseOwned drops every target owned by the lease', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [] })
   const lease = wsLease()
   const out = await launch({ driver, lease, app: 'Code' })
 
@@ -942,7 +1040,7 @@ test('session label validation happens before driver traffic', async () => {
 /* ---------------------------------------------------------------- registry */
 
 test('workspace/session capability names are registered and classified', async () => {
-  const driver = fakeDriver()
+  const driver = fakeDriver({ preLaunchWindows: [] })
   const map = createCapabilities({
     driver,
     media: { saveImage: async () => ({ path: 'x' }) },
