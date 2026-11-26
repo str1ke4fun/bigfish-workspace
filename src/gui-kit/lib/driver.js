@@ -69,7 +69,7 @@ export function scrubEnv(env = process.env) {
   const out = {}
   for (const [key, value] of Object.entries(env ?? {})) {
     if (/KEY|PASSWORD|SECRET|TOKEN|COOKIE|CREDENTIAL/i.test(key)) continue
-    if (/^DSH_/.test(key)) continue
+    if (/^DSH_/i.test(key)) continue
     out[key] = value
   }
   return out
@@ -84,7 +84,7 @@ export function scrubEnv(env = process.env) {
  * @param {Function} [options.spawn] `child_process.spawn`-compatible (used for telemetry disable).
  * @param {Function} [options.createClient] Factory matching `createMcpStdioClient`.
  * @param {Function} [options.log] Diagnostic sink.
- * @param {Function} [options.now] Clock (accepted for callers/tests; unused here).
+ * @param {Function} [options.now] Clock used to time the successful start log.
  */
 export function createDriver({
   exe = '',
@@ -98,10 +98,12 @@ export function createDriver({
   const exeDir = exePath ? dirname(exePath) : ''
 
   let client = null
+  let pending = null
   let connected = false
   let version = ''
   let disposed = false
   let startPromise = null
+  let startReject = null
   let telemetryTried = false
   const inFlight = new Set()
 
@@ -122,6 +124,22 @@ export function createDriver({
   function rejectAllInFlight(error) {
     for (const entry of inFlight) entry.reject(error)
     inFlight.clear()
+  }
+
+  /** Stop both the live client and a client still being initialized. */
+  function stopClient() {
+    const current = client
+    const waiting = pending
+    client = null
+    pending = null
+    try { current?.dispose?.() } catch { /* ignore */ }
+    if (waiting && waiting !== current) {
+      try { waiting.dispose?.() } catch { /* ignore */ }
+    }
+  }
+
+  function ensureAlive() {
+    if (disposed) throw new GuiError('DRIVER_EXIT', 'driver is disposed')
   }
 
   function telemetryDisable() {
@@ -146,7 +164,7 @@ export function createDriver({
   }
 
   async function doStart() {
-    if (disposed) throw new GuiError('DRIVER_EXIT', 'driver is disposed')
+    ensureAlive()
     if (!exePath) throw new GuiError('DRIVER_NOT_FOUND', 'driver executable is not configured')
 
     const startedAt = now()
@@ -170,9 +188,12 @@ export function createDriver({
           rejectAllInFlight(new GuiError('DRIVER_EXIT', `driver exited: ${reason}`, { cause: err }))
         },
       })
+      pending = created
 
       const init = await created.initialize({ clientInfo: { name: 'gui-kit', version: '0.1.0' } })
+      ensureAlive()
       const tools = await created.listTools()
+      ensureAlive()
       const names = new Set(
         (Array.isArray(tools) ? tools : []).map((tool) => String(tool?.name ?? '')),
       )
@@ -184,6 +205,8 @@ export function createDriver({
         )
       }
 
+      ensureAlive()
+      pending = null
       client = created
       connected = true
       version = String(init?.serverInfo?.version ?? '')
@@ -192,6 +215,7 @@ export function createDriver({
     } catch (err) {
       connected = false
       if (client === created) client = null
+      if (pending === created) pending = null
       try { created?.dispose?.() } catch { /* ignore */ }
       throw err
     }
@@ -201,7 +225,14 @@ export function createDriver({
   function start() {
     if (connected && client && !client.closed) return Promise.resolve(status())
     if (startPromise) return startPromise
-    startPromise = doStart().finally(() => { startPromise = null })
+    const run = new Promise((resolve, reject) => {
+      startReject = reject
+      doStart().then(resolve, reject)
+    })
+    startPromise = run.finally(() => {
+      startPromise = null
+      startReject = null
+    })
     return startPromise
   }
 
@@ -255,10 +286,17 @@ export function createDriver({
     if (disposed) return
     disposed = true
     connected = false
-    rejectAllInFlight(new GuiError('DRIVER_EXIT', 'driver is disposed'))
-    const current = client
-    client = null
-    try { current?.dispose?.() } catch { /* ignore */ }
+    const failure = new GuiError('DRIVER_EXIT', 'driver is disposed')
+    rejectAllInFlight(failure)
+    // Cancel a start() still awaiting initialize/listTools so it cannot come
+    // back connected after disposal; doStart re-checks `disposed` after every
+    // await and closes the pending client in its catch.
+    if (startReject) {
+      const reject = startReject
+      startReject = null
+      reject(failure)
+    }
+    stopClient()
   }
 
   return { start, call, status, dispose }

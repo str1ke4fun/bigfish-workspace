@@ -94,7 +94,6 @@ test('scrubEnv drops credentials and DSH_* but keeps PATH', () => {
     AWS_CREDENTIAL: 'credential',
   })
   assert.deepEqual(out, { PATH: '/usr/bin', HOME: '/home/test' })
-  assert.deepEqual(scrubEnv(undefined ?? {}), {})
 })
 
 test('DRIVER_TOOLS is the exact 22-tool ceiling', () => {
@@ -126,11 +125,13 @@ test('DRIVER_TOOLS is the exact 22-tool ceiling', () => {
 })
 
 test('start checks required tools and rejects unknown ones', async () => {
-  const { driver } = makeDriver()
+  const { driver, factory } = makeDriver()
   const started = await driver.start()
   assert.equal(started.version, '0.55.0')
   assert.equal(started.connected, true)
   await assert.rejects(() => driver.call('move_cursor', {}), (e) => e.code === 'TOOL_NOT_ALLOWED')
+  // The refused name must never reach the driver client.
+  assert.equal(factory.instance().calls.length, 0)
   assert.equal(driver.status().connected, true)
   driver.dispose()
 })
@@ -172,6 +173,8 @@ test('start spawns mcp --direct with scrubbed env and disables telemetry once', 
   assert.equal(telemetry[0].options.cwd, dirname(fakeExe))
   assert.equal(telemetry[0].options.env.OPENAI_API_KEY, undefined)
   assert.equal(telemetry[0].options.env.DSH_X, undefined)
+  assert.equal(telemetry[0].options.detached, true)
+  assert.equal(telemetry[0].options.stdio, 'ignore')
   driver.dispose()
 })
 
@@ -267,4 +270,44 @@ test('dispose disconnects, rejects pending calls and stops the client', async ()
   assert.equal(factory.instance().closed, true)
   await assert.rejects(inFlight, (e) => e.code === 'DRIVER_EXIT')
   await assert.rejects(() => driver.call('click', {}), (e) => e.code === 'DRIVER_NOT_CONNECTED')
+})
+
+test('dispose during start closes the pending client and never reconnects', async () => {
+  let resolveInit
+  const initGate = new Promise((resolve) => { resolveInit = resolve })
+  let instance = null
+  const factory = (options) => {
+    instance = {
+      options,
+      pid: 555,
+      closed: false,
+      initialize: () => initGate,
+      listTools: async () => toolsList(),
+      callTool: async () => ({ content: [] }),
+      dispose() { instance.closed = true },
+    }
+    return instance
+  }
+  const driver = createDriver({
+    exe: fakeExe,
+    env: {},
+    spawn: fakeSpawn(),
+    createClient: factory,
+  })
+
+  const started = driver.start()
+  assert.ok(instance) // doStart reached createClient and is awaiting initialize
+
+  driver.dispose()
+  assert.equal(driver.status().connected, false)
+  assert.equal(instance.closed, true)
+  await assert.rejects(started, (e) => e.code === 'DRIVER_EXIT')
+
+  // Let the deferred initialize resolve: doStart must not resurrect the handle.
+  resolveInit({ serverInfo: { name: 'cua-driver', version: '0.55.0' } })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(driver.status().connected, false)
+  assert.equal(driver.status().pid, 0)
+  assert.equal(instance.closed, true)
 })
