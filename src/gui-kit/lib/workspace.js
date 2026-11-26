@@ -9,10 +9,9 @@
  *     fronted; this module never asks for a foreground launch.
  *   - `place` moves one exact window through `set_window_frame` using the
  *     desktop coordinate space reported by `list_windows`.
- *   - `focus` is exclusive-only. The driver tool ceiling deliberately does not
- *     include `bring_to_front`, so true foreground activation is not exposed:
- *     after the exclusive and allowlist checks `focus` reports a documented
- *     limitation instead of faking activation with a frame move.
+ *   - `focus` is exclusive-only. After the exclusive and allowlist checks it
+ *     calls the driver's `bring_to_front`; a non-exclusive lease is
+ *     `MODE_DENIED` before any driver traffic.
  *   - `close` only accepts targets this lease launched or bound. The driver
  *     ceiling also has no window-close tool (`kill_app` is deliberately
  *     withheld), so `close` relinquishes ownership and reports a limitation;
@@ -20,7 +19,9 @@
  *   - `openBrowser` composes `prepareBrowser` (isolated_new/isolated_named)
  *     with `place` on the chosen display and returns the tab target.
  *   - sessions and recording forward to `start_session` / `end_session` /
- *     `start_recording` / `stop_recording`.
+ *     `start_recording` / `stop_recording`. Recording does not synthesize an
+ *     output path: the driver chooses its own default unless the caller passes
+ *     one explicitly.
  *
  * Ownership is per lease and in memory (`Map<leaseId, Set<targetKey>>`). The
  * service calls `releaseOwned(leaseId)` when a lease is revoked or expires, so
@@ -44,8 +45,6 @@ import { isAppAllowed } from './policy.js'
 import { findWindowTarget, normalizeWindow, targetKey } from './targets.js'
 import { prepareBrowser } from './web.js'
 
-/** Driver-side default; `~` is expanded by the driver process, not by us. */
-const DEFAULT_RECORDING_DIR = '~/.gui-kit/recordings'
 /** `C:\...` / `C:/...` is absolute from the driver's Windows perspective. */
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/
 /** `~`, `~/...` and `~\...` are driver-relative to the driver user's home. */
@@ -147,9 +146,14 @@ function resolveFrame({ display, x, y, width, height }) {
   return { x: left, y: top, width, height }
 }
 
-/** Absolute or ~-rooted recording output; paths are resolved on the driver. */
+/**
+ * A caller-supplied recording output directory. Returns '' when the caller
+ * passed none, so `start_recording` is called without `output_dir` and the
+ * driver uses its own default. A supplied path is driver-side (the driver may
+ * be a Windows process), so it must be absolute or `~`-rooted.
+ */
 function resolveRecordingDir(value) {
-  if (value === undefined || value === null) return DEFAULT_RECORDING_DIR
+  if (value === undefined || value === null) return ''
   if (typeof value !== 'string' || !value.trim()) {
     bad('record.start requires a non-empty outputDir')
   }
@@ -496,12 +500,12 @@ export async function place({
 /**
  * Focus a window. Exclusive leases only.
  *
- * True foreground activation requires `bring_to_front`, which is deliberately
- * not in `DRIVER_TOOLS`; this function therefore performs the authorization
- * and existence checks and reports the limitation. It does not move the window
- * and does not pretend a `set_window_frame` call activated it.
+ * A non-exclusive lease is refused with `MODE_DENIED` before any driver call.
+ * For an exclusive lease the target is re-checked against the lease's app
+ * policy and the driver's `bring_to_front` activates the exact window. This is
+ * the deliberate foreground escalation exclusive mode exists for.
  *
- * @returns {Promise<{ ok: true, focused: false, limited: 'foreground_activation_unavailable' }>}
+ * @returns {Promise<{ ok: true, focused: true }>}
  */
 export async function focus({ driver, lease, target } = {}) {
   requireDriver(driver, 'focus')
@@ -510,12 +514,13 @@ export async function focus({ driver, lease, target } = {}) {
     throw new GuiError('MODE_DENIED', 'focus requires an exclusive lease')
   }
 
-  await resolveWindow(driver, target, lease)
-  return {
-    ok: true,
-    focused: false,
-    limited: 'foreground_activation_unavailable',
-  }
+  const window = await resolveWindow(driver, target, lease)
+  await callTool(driver, 'bring_to_front', {
+    pid: window.pid,
+    window_id: window.windowId,
+  }, 'TARGET_GONE')
+
+  return { ok: true, focused: true }
 }
 
 /**
@@ -660,23 +665,25 @@ export async function sessionEnd({ driver, lease, label } = {}) {
 /**
  * Start trajectory recording for the calling session.
  *
- * The driver requires `output_dir`. It is driver-side (the driver may be a
- * Windows process), so it must be absolute or `~`-rooted; the default is
- * `~/.gui-kit/recordings`. The optional `target` from the spec is not used:
- * `start_recording` is session-wide, not target-scoped.
+ * `output_dir` is driver-side (the driver may be a Windows process). When the
+ * caller passes one it must be absolute or `~`-rooted and is forwarded as-is.
+ * When omitted, no path is sent: the driver uses its own default. gui-kit never
+ * synthesizes a Linux absolute path for a Windows driver. The optional `target`
+ * from the spec is not used: `start_recording` is session-wide, not
+ * target-scoped.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} options.lease
  * @param {string} [options.outputDir] Absolute or ~-rooted driver-side directory.
- * @returns {Promise<{ ok: true, outputDir: string }>}
+ * @returns {Promise<{ ok: true, outputDir?: string }>}
  */
 export async function recordStart({ driver, lease, outputDir } = {}) {
   requireDriver(driver, 'record.start')
   assertLease(lease)
   const dir = resolveRecordingDir(outputDir)
-  await callTool(driver, 'start_recording', { output_dir: dir }, 'INTERNAL')
-  return { ok: true, outputDir: dir }
+  await callTool(driver, 'start_recording', dir ? { output_dir: dir } : {}, 'INTERNAL')
+  return dir ? { ok: true, outputDir: dir } : { ok: true }
 }
 
 /**

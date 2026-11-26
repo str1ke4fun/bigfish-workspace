@@ -43,6 +43,7 @@ export const DRIVER_TOOLS = new Set([
   'end_session',
   'start_recording',
   'stop_recording',
+  'bring_to_front',
   'browser_prepare',
   'get_browser_state',
   'browser_navigate',

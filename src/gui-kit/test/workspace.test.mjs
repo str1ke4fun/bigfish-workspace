@@ -114,6 +114,14 @@ function fakeDriver({
           }
         case 'set_window_frame':
           return { structuredContent: { ok: true, ...clone(args) } }
+        case 'bring_to_front':
+          return {
+            structuredContent: {
+              ok: true,
+              previous_fg_hwnd: 1,
+              now_fg_hwnd: 2,
+            },
+          }
         case 'browser_prepare':
           return clone(prepare)
         case 'get_browser_state':
@@ -325,7 +333,7 @@ test('focus is exclusive-only and never touches the driver otherwise', async () 
   assert.equal(driver.calls.length, 0)
 })
 
-test('focus reports the foreground activation limitation without faking it', async () => {
+test('focus activates an exclusive target through bring_to_front', async () => {
   const driver = fakeDriver()
   const lease = wsLease({ mode: 'exclusive' })
 
@@ -335,12 +343,11 @@ test('focus reports the foreground activation limitation without faking it', asy
     target: { kind: 'window', pid: 42, windowId: 55 },
   })
 
-  assert.equal(out.ok, true)
-  assert.equal(out.focused, false)
-  assert.equal(out.limited, 'foreground_activation_unavailable')
-  // No activation or frame tool is exposed for focus, so nothing is faked.
+  assert.deepEqual(out, { ok: true, focused: true })
+  const [bring] = callsOf(driver, 'bring_to_front')
+  assert.deepEqual(bring.args, { pid: 42, window_id: 55 })
+  // Focus is activation, not a frame move.
   assert.equal(callsOf(driver, 'set_window_frame').length, 0)
-  assert.equal(callsOf(driver, 'bring_to_front').length, 0)
 })
 
 /* --------------------------------------------------------------------- close */
@@ -476,15 +483,13 @@ test('sessions and recording forward to the driver', async () => {
   assert.deepEqual(callsOf(driver, 'stop_recording')[0].args, { session: 'run-1' })
 })
 
-test('recordStart defaults to a driver-side home directory and validates outputDir', async () => {
+test('recordStart omits output_dir by default and validates a supplied path', async () => {
   const driver = fakeDriver()
   const lease = wsLease()
 
-  await recordStart({ driver, lease })
-  assert.equal(
-    callsOf(driver, 'start_recording')[0].args.output_dir,
-    '~/.gui-kit/recordings',
-  )
+  assert.deepEqual(await recordStart({ driver, lease }), { ok: true })
+  // No synthesized Linux/home path reaches a possibly Windows driver.
+  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {})
 
   for (const outputDir of ['', 'relative/dir', 7]) {
     await assert.rejects(
@@ -588,7 +593,11 @@ test('workspace/session capability names are registered and classified', async (
   const focused = await map.get('workspace.focus')({
     target: launched.target,
   }, focusLease)
-  assert.equal(focused.limited, 'foreground_activation_unavailable')
+  assert.deepEqual(focused, { ok: true, focused: true })
+  assert.deepEqual(callsOf(driver, 'bring_to_front')[0].args, {
+    pid: 42,
+    window_id: 55,
+  })
 
   await map.get('session.start')({ label: 's1' }, lease)
   await map.get('session.end')({ label: 's1' }, lease)
