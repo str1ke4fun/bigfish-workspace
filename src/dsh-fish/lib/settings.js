@@ -236,6 +236,15 @@ export const DEFAULTS = {
   // 宿主托管（2026-11-25）
   // detail 管看多少，input 管能不能点/输入；终端/浏览器是显式接受可输入的。
   hostCua: {
+    // 宿主托管后端：embedded = 插件自己 spawn 驱动（旧行为）；gui-kit = 走
+    // 独立的 loopback 服务。默认保持 embedded，升级后行为不变，由用户显式切换。
+    backend: 'embedded',
+    guiKit: {
+      url: 'http://127.0.0.1:8791',
+      // 控制 token 优先取 token，再取 tokenFile，最后回落到 ~/.gui-kit/token。
+      token: '',
+      tokenFile: '',
+    },
     ttlMs: 15 * 60_000,
     exe: '',
     apps: [...DEFAULT_HOST_APPS],
@@ -269,6 +278,42 @@ export const CONFIG_PATCH_KEYS = [
   'avoid', 'browse', 'video', 'comment', 'notify', 'chat', 'memory',
   'tools', 'observe', 'ui', 'presence', 'pet', 'work', 'hostCua',
 ]
+
+/** hostCua 后端只有这两个值；拼错不能静默生效，也不能悄悄退回旧后端。 */
+export const HOST_CUA_BACKENDS = Object.freeze(['embedded', 'gui-kit'])
+
+/**
+ * 写盘前的强校验（纯函数）。与 normalizeConfig 的分工：
+ *   - normalizeConfig 负责“读的时候永远给一份可用的配置”，坏枚举回落默认；
+ *   - 这个函数负责“写的时候拒绝明显写错的键”，返回明确的错误而不是静默存下
+ *     一个永远不会生效的幽灵配置。
+ * 只检查确实提供的字段；未提供的字段沿用默认值。
+ */
+export function validateConfig(config = {}) {
+  const hc = config?.hostCua
+  if (hc === undefined || hc === null) return
+  if (typeof hc !== 'object' || Array.isArray(hc)) {
+    throw new Error('hostCua 必须是对象')
+  }
+  if (hc.backend !== undefined && !HOST_CUA_BACKENDS.includes(hc.backend)) {
+    throw new Error(
+      `hostCua.backend 只接受 ${HOST_CUA_BACKENDS.join(' 或 ')}，收到 ${JSON.stringify(hc.backend)}`,
+    )
+  }
+  const gk = hc.guiKit
+  if (gk === undefined || gk === null) return
+  if (typeof gk !== 'object' || Array.isArray(gk)) {
+    throw new Error('hostCua.guiKit 必须是对象')
+  }
+  if (gk.url !== undefined && (typeof gk.url !== 'string' || !gk.url.trim())) {
+    throw new Error('hostCua.guiKit.url 必须是非空字符串')
+  }
+  for (const key of ['token', 'tokenFile']) {
+    if (gk[key] !== undefined && typeof gk[key] !== 'string') {
+      throw new Error(`hostCua.guiKit.${key} 必须是字符串`)
+    }
+  }
+}
 
 const LIMITS = {
   growthDays: [7, 180],
@@ -448,6 +493,18 @@ export function normalizeConfig(raw = {}) {
 
   // 宿主托管：嵌套组补全 + 名单去重 + detail/input 映射校验。
   cfg.hostCua = { ...DEFAULTS.hostCua, ...(cfg.hostCua && typeof cfg.hostCua === 'object' && !Array.isArray(cfg.hostCua) ? cfg.hostCua : {}) }
+  // backend 只接受两个明确值；读配置时坏值安全回落到 embedded（写配置时由
+  // validateConfig 先拒绝，见 updateConfig）。不把未知字符串带进 host-cua.js。
+  cfg.hostCua.backend = cfg.hostCua.backend === 'gui-kit' ? 'gui-kit' : 'embedded'
+  cfg.hostCua.guiKit = {
+    ...DEFAULTS.hostCua.guiKit,
+    ...(cfg.hostCua.guiKit && typeof cfg.hostCua.guiKit === 'object' && !Array.isArray(cfg.hostCua.guiKit) ? cfg.hostCua.guiKit : {}),
+  }
+  cfg.hostCua.guiKit.url = typeof cfg.hostCua.guiKit.url === 'string' && cfg.hostCua.guiKit.url.trim()
+    ? cfg.hostCua.guiKit.url.trim()
+    : DEFAULTS.hostCua.guiKit.url
+  cfg.hostCua.guiKit.token = String(cfg.hostCua.guiKit.token ?? '').trim()
+  cfg.hostCua.guiKit.tokenFile = String(cfg.hostCua.guiKit.tokenFile ?? '').trim()
   cfg.hostCua.exe = String(cfg.hostCua.exe ?? '').trim()
   cfg.hostCua.apps = dedupe(cfg.hostCua.apps)
   cfg.hostCua.deny = dedupe(cfg.hostCua.deny)
@@ -577,6 +634,9 @@ export async function loadConfig(root) {
 export async function updateConfig(patch, root) {
   const { config: cur } = await loadConfig(root)
   const merged = deepMerge(cur, patch && typeof patch === 'object' ? patch : {})
+  // 先拒绝明显写错的枚举，再归一落盘。否则 backend: 'gui-klt' 会被 normalize
+  // 悄悄改成 embedded，用户以为切了后端、实际什么都没发生。
+  validateConfig(merged)
   // pet.ambient 是**替换单元**，不参与深合并：氛围策略的操作会删除某个 mode 的覆盖，
   // 深合并会把旧配置里的键又捡回来（写成功但读回旧值）。
   if (patch && typeof patch === 'object' && patch.pet && typeof patch.pet === 'object'

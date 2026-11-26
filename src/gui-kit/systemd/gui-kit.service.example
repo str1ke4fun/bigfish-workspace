@@ -1,0 +1,32 @@
+# gui-kit systemd unit example.
+#
+# Copy to /etc/systemd/system/gui-kit.service (system) or
+# ~/.config/systemd/user/gui-kit.service (per-user), adjust the paths, then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now gui-kit.service
+#
+# The service always binds 127.0.0.1; there is no public-listener option.
+# Replace <windows-user> and <version> with the real driver install location,
+# or remove GUI_KIT_DRIVER_EXE and set driver.exe in ~/.gui-kit/config.json.
+#
+# For a per-user unit, drop User=/Group= and use `systemctl --user`.
+
+[Unit]
+Description=gui-kit host GUI capability service (loopback only)
+After=network.target
+
+[Service]
+Type=simple
+User=str1k3
+Group=str1k3
+WorkingDirectory=/opt/gui-kit
+Environment=GUI_KIT_ROOT=/home/%u/.gui-kit
+Environment=GUI_KIT_DRIVER_EXE=/mnt/c/Users/<windows-user>/AppData/Local/bigfish/host-cua/<version>/cua-driver.exe
+ExecStart=/usr/bin/node /opt/gui-kit/bin/gui-kit.mjs serve --port 8791
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

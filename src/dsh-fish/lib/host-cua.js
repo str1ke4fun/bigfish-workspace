@@ -12,7 +12,8 @@
  */
 
 import { spawn as nodeSpawn } from 'node:child_process'
-import { existsSync, promises as fs } from 'node:fs'
+import { existsSync, promises as fs, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { createGuiKitClient as createGuiKitHttpClient } from './gui-kit-client.js'
@@ -118,9 +119,26 @@ export function createHostCua({
   const guiKitUrl = String(
     guiKitSettings.url ?? cfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? 'http://127.0.0.1:8791',
   ).trim()
-  const guiKitToken = String(
-    guiKitSettings.token ?? cfg.guiKitToken ?? process.env.GUI_KIT_TOKEN ?? '',
-  ).trim()
+  // 控制 token 只在 gui-kit 后端真正用到时才读盘，避免 embedded 模式也去碰用户主目录。
+  // 优先级：显式 token → 显式 tokenFile → ~/.gui-kit/token（gui-kit 自己创建的）。
+  function readTokenFile(file) {
+    const path = String(file ?? '').trim()
+    if (!path) return ''
+    const expanded = path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path
+    try {
+      return readFileSync(expanded, 'utf8').trim()
+    } catch {
+      return ''
+    }
+  }
+  function guiKitToken() {
+    const explicit = String(
+      guiKitSettings.token ?? cfg.guiKitToken ?? process.env.GUI_KIT_TOKEN ?? '',
+    ).trim()
+    if (explicit) return explicit
+    return readTokenFile(guiKitSettings.tokenFile)
+      || readTokenFile(join(homedir(), '.gui-kit', 'token'))
+  }
 
   let phase = 'off'
   let client = null
@@ -143,7 +161,7 @@ export function createHostCua({
   let revokeTail = Promise.resolve()
 
   function guiKitClient() {
-    if (!guiKit) guiKit = createGuiKitClient({ url: guiKitUrl, token: guiKitToken })
+    if (!guiKit) guiKit = createGuiKitClient({ url: guiKitUrl, token: guiKitToken() })
     return guiKit
   }
 

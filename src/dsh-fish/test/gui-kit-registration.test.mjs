@@ -1,0 +1,137 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { createHostCua } from '../lib/host-cua.js'
+import {
+  DEFAULTS, loadConfig, normalizeConfig, updateConfig,
+} from '../lib/settings.js'
+
+function rootFor(t) {
+  const root = mkdtempSync(join(tmpdir(), 'gui-kit-registration-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
+function fakeClient(overrides = {}) {
+  return {
+    driverCalls: [],
+    async setDriver(exe) {
+      this.driverCalls.push(exe)
+      return { ok: true, exe }
+    },
+    ...overrides,
+  }
+}
+
+const STABLE_EXE = 'C:\\Users\\x\\AppData\\Local\\bigfish\\host-cua\\0.55.0\\cua-driver.exe'
+
+test('registration is forwarded to gui-kit exactly once', async (t) => {
+  const root = rootFor(t)
+  const fake = fakeClient()
+  const hc = createHostCua({
+    root,
+    config: { hostCua: { backend: 'gui-kit' } },
+    createGuiKitClient: () => fake,
+  })
+
+  await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+
+  assert.equal(fake.driverCalls.length, 1)
+  assert.equal(fake.driverCalls[0].endsWith('cua-driver.exe'), true)
+  assert.match(fake.driverCalls[0], /^\/mnt\/c\//)
+  assert.match(readFileSync(join(root, 'host-cua.json'), 'utf8'), /cua-driver\.exe/)
+})
+
+test('embedded backend persists registration without calling gui-kit', async (t) => {
+  const root = rootFor(t)
+  const hc = createHostCua({
+    root,
+    config: { hostCua: { backend: 'embedded' } },
+    createGuiKitClient: () => { throw new Error('gui-kit client must not be created') },
+  })
+
+  const ok = await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+
+  assert.equal(ok, true)
+  assert.match(readFileSync(join(root, 'host-cua.json'), 'utf8'), /cua-driver\.exe/)
+})
+
+test('a failed forward is logged and never rejects registration', async (t) => {
+  const root = rootFor(t)
+  const lines = []
+  const hc = createHostCua({
+    root,
+    log: (line) => lines.push(line),
+    config: { hostCua: { backend: 'gui-kit' } },
+    createGuiKitClient: () => fakeClient({
+      async setDriver() { throw new Error('boom') },
+    }),
+  })
+
+  const ok = await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+
+  assert.equal(ok, true)
+  assert.ok(lines.some((line) => /驱动注册转发失败/.test(line)))
+})
+
+test('guiKit.tokenFile supplies the control token when no inline token is set', async (t) => {
+  const root = rootFor(t)
+  const tokenFile = join(root, 'gui-kit-token')
+  writeFileSync(tokenFile, `${'a'.repeat(64)}\n`, { mode: 0o600 })
+  let clientOptions = null
+  const fake = fakeClient()
+  const hc = createHostCua({
+    root,
+    config: { hostCua: { backend: 'gui-kit', guiKit: { tokenFile } } },
+    createGuiKitClient: (options) => {
+      clientOptions = options
+      return fake
+    },
+  })
+
+  await hc.refreshRegistration({ version: '0.55.0', exe: STABLE_EXE })
+
+  assert.equal(clientOptions?.token, 'a'.repeat(64))
+  assert.equal(clientOptions?.url, DEFAULTS.hostCua.guiKit.url)
+})
+
+test('hostCua defaults keep the embedded backend and a loopback gui-kit URL', () => {
+  const cfg = normalizeConfig({})
+  assert.equal(cfg.hostCua.backend, 'embedded')
+  assert.equal(cfg.hostCua.guiKit.url, 'http://127.0.0.1:8791')
+  assert.equal(cfg.hostCua.guiKit.token, '')
+  assert.equal(cfg.hostCua.guiKit.tokenFile, '')
+  assert.equal(DEFAULTS.hostCua.backend, 'embedded')
+})
+
+test('hostCua gui-kit backend, URL, token and tokenFile are normalized', () => {
+  const cfg = normalizeConfig({
+    hostCua: {
+      backend: 'gui-kit',
+      guiKit: { url: '  http://127.0.0.1:9000  ', token: ' inline ', tokenFile: ' /tmp/token ' },
+    },
+  })
+  assert.equal(cfg.hostCua.backend, 'gui-kit')
+  assert.equal(cfg.hostCua.guiKit.url, 'http://127.0.0.1:9000')
+  assert.equal(cfg.hostCua.guiKit.token, 'inline')
+  assert.equal(cfg.hostCua.guiKit.tokenFile, '/tmp/token')
+})
+
+test('an unknown persisted backend falls back to embedded instead of breaking reads', () => {
+  const cfg = normalizeConfig({ hostCua: { backend: 'bogus' } })
+  assert.equal(cfg.hostCua.backend, 'embedded')
+  assert.equal(cfg.hostCua.guiKit.url, DEFAULTS.hostCua.guiKit.url)
+})
+
+test('updateConfig rejects an unknown hostCua.backend with a clear error and writes nothing', async (t) => {
+  const root = rootFor(t)
+  await assert.rejects(
+    () => updateConfig({ hostCua: { backend: 'bogus' } }, root),
+    (err) => /hostCua\.backend/.test(err.message) && /embedded/.test(err.message) && /gui-kit/.test(err.message),
+  )
+  const { config } = await loadConfig(root)
+  assert.equal(config.hostCua.backend, 'embedded')
+})
