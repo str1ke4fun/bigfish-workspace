@@ -79,6 +79,18 @@ test('non-2xx { code } becomes a coded error and keeps the status', async () => 
   )
 })
 
+test('a non-2xx response without JSON is INTERNAL, not BAD_ARGS', async () => {
+  const client = createGuiKitClient({
+    url: 'http://127.0.0.1:8791',
+    token: 'ctrl',
+    fetch: fakeFetch(() => ({ status: 502, body: undefined })),
+  })
+  await assert.rejects(
+    () => client.state(),
+    (err) => err.code === 'INTERNAL' && err.status === 502,
+  )
+})
+
 test('an unreachable service is GUI_KIT_UNAVAILABLE and retryable', async () => {
   const client = createGuiKitClient({
     url: 'http://127.0.0.1:1',
@@ -87,6 +99,42 @@ test('an unreachable service is GUI_KIT_UNAVAILABLE and retryable', async () => 
   })
   await assert.rejects(
     () => client.state(),
+    (err) => err.code === 'GUI_KIT_UNAVAILABLE' && err.retryable === true,
+  )
+})
+
+test('request timeouts are retryable GUI_KIT_UNAVAILABLE', async () => {
+  const fetch = (url, init = {}) => new Promise((resolve, reject) => {
+    init.signal?.addEventListener('abort', () => {
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    })
+  })
+  const client = createGuiKitClient({ url: 'http://x', token: 'ctrl', fetch, timeoutMs: 15 })
+  await assert.rejects(
+    () => client.state(),
+    (err) => err.code === 'GUI_KIT_UNAVAILABLE' && err.retryable === true,
+  )
+})
+
+test('call honors the caller timeout instead of the client default', async () => {
+  const fetch = (url, init = {}) => {
+    if (url.endsWith('/control/leases')) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async text() { return JSON.stringify({ lease: { id: 'l1' }, secret: 's' }) },
+      })
+    }
+    return new Promise((resolve, reject) => {
+      init.signal?.addEventListener('abort', () => {
+        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      })
+    })
+  }
+  const client = createGuiKitClient({ url: 'http://x', token: 'ctrl', fetch, timeoutMs: 5000 })
+  await client.createLease({})
+  await assert.rejects(
+    () => client.call('targets.list', {}, { timeoutMs: 10 }),
     (err) => err.code === 'GUI_KIT_UNAVAILABLE' && err.retryable === true,
   )
 })
@@ -128,4 +176,24 @@ test('revokeLease posts the lease id back to the control plane', async () => {
   await client.createLease({ mode: 'managed' })
   const out = await client.revokeLease('lse_9')
   assert.equal(out.revoked, true)
+})
+
+test('a failed revoke still drops the lease secret', async () => {
+  const fetch = fakeFetch((url) => {
+    if (url.endsWith('/control/leases')) {
+      return { body: { lease: { id: 'lse_1' }, secret: 's1' } }
+    }
+    if (url.endsWith('/revoke')) {
+      return { status: 500, body: { ok: false, code: 'INTERNAL' } }
+    }
+    if (url.endsWith('/call')) return { body: { ok: true, result: 'ok' } }
+    throw new Error(`unexpected url ${url}`)
+  })
+  const client = createGuiKitClient({ url: 'http://127.0.0.1:8791', token: 'ctrl', fetch })
+  await client.createLease({})
+  await assert.rejects(() => client.revokeLease('lse_1'), (err) => err.code === 'INTERNAL')
+  await assert.rejects(
+    () => client.call('targets.list', {}),
+    (err) => err.code === 'LEASE_REQUIRED',
+  )
 })

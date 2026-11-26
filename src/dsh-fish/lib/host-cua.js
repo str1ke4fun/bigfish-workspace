@@ -55,6 +55,11 @@ const GUI_THROW_ERRORS = new Set([
   'LEASE_REQUIRED', 'LEASE_EXPIRED', 'RATE_LIMITED', 'ACTION_BUDGET',
 ])
 
+/** 服务状态最多缓存 2 秒：驱动退出/重启/服务挂掉要能被工作台看到。 */
+const SERVICE_STATE_TTL_MS = 2_000
+/** 撤销租约的硬上限：off 不能被一个卡住的 HTTP 请求拖住。 */
+const REVOKE_TIMEOUT_MS = 2_000
+
 /** 剔除可能带凭据的环境变量；保留 Windows/interop 必需变量。 */
 export function scrubEnv(env = process.env) {
   const out = {}
@@ -131,6 +136,8 @@ export function createHostCua({
   let guiKit = null
   let activeLeaseId = ''
   let serviceState = null
+  let serviceStateAt = 0
+  let serviceOutage = false
   let stateRefreshing = false
   let stateTail = Promise.resolve()
   let revokeTail = Promise.resolve()
@@ -183,6 +190,13 @@ export function createHostCua({
     return spec
   }
 
+  /** 服务快照作废：off/到期/撤销后不能继续展示上一条驱动的状态。 */
+  function clearServiceState() {
+    serviceState = null
+    serviceStateAt = 0
+    serviceOutage = false
+  }
+
   /** 读 gui-kit 状态；不可达只记成 GUI_KIT_UNAVAILABLE，不冒充驱动错误。 */
   function refreshServiceState() {
     if (stateRefreshing) return stateTail
@@ -190,11 +204,24 @@ export function createHostCua({
     const run = (async () => {
       try {
         const state = await guiKitClient().state()
-        if (state && typeof state === 'object') serviceState = state
+        if (state && typeof state === 'object') {
+          serviceState = state
+          serviceStateAt = now()
+          if (serviceOutage) {
+            serviceOutage = false
+            if (mode.status().mode !== 'off' && phase === 'error' && lastError === 'GUI_KIT_UNAVAILABLE') {
+              phase = 'on'
+              lastError = ''
+            }
+          }
+        }
       } catch (err) {
         if (guiKitCode(err) === 'GUI_KIT_UNAVAILABLE') {
           serviceState = null
+          serviceStateAt = 0
+          serviceOutage = true
           lastError = 'GUI_KIT_UNAVAILABLE'
+          if (mode.status().mode !== 'off') phase = 'error'
         } else {
           log(`[host-cua] gui-kit 状态读取失败：${guiKitCode(err)}`)
         }
@@ -206,6 +233,35 @@ export function createHostCua({
     return run
   }
 
+  /** 撤销请求无论客户端多不配合都要在 REVOKE_TIMEOUT_MS 左右结束。 */
+  async function revokeWithDeadline(id) {
+    let attempt
+    try {
+      attempt = guiKitClient().revokeLease(id, { timeoutMs: REVOKE_TIMEOUT_MS })
+    } catch (err) {
+      return guiKitCode(err)
+    }
+    // Race 的超时分支可能先落；先挂一个 noop 防止迟到的 rejection 变成
+    // unhandled。
+    attempt.catch(() => {})
+    let timer = null
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), REVOKE_TIMEOUT_MS + 250)
+      if (typeof timer?.unref === 'function') timer.unref()
+    })
+    const outcome = await Promise.race([
+      attempt.then(() => 'done', (err) => ({ code: guiKitCode(err) })),
+      timeout,
+    ])
+    if (timer !== null) clearTimeout(timer)
+    if (outcome === 'timeout') {
+      log(`[host-cua] gui-kit 撤销租约超时（${REVOKE_TIMEOUT_MS}ms）`)
+      return 'GUI_KIT_UNAVAILABLE'
+    }
+    if (outcome && typeof outcome === 'object') return outcome.code
+    return ''
+  }
+
   /**
    * 撤销当前租约。重复调用共享同一个 promise：显式 off 会等 onChange 里
    * 触发的撤销跑完，而不是提前返回。
@@ -215,12 +271,9 @@ export function createHostCua({
     activeLeaseId = ''
     if (!id) return revokeTail
     const run = (async () => {
-      try {
-        await guiKitClient().revokeLease(id)
-      } catch (err) {
-        if (guiKitCode(err) === 'GUI_KIT_UNAVAILABLE') lastError = 'GUI_KIT_UNAVAILABLE'
-        log(`[host-cua] gui-kit 撤销租约失败（${reason}）：${guiKitCode(err)}`)
-      }
+      const code = await revokeWithDeadline(id)
+      if (code === 'GUI_KIT_UNAVAILABLE') lastError = 'GUI_KIT_UNAVAILABLE'
+      else if (code) log(`[host-cua] gui-kit 撤销租约失败（${reason}）：${code}`)
     })()
     revokeTail = run.then(() => undefined, () => undefined)
     return run
@@ -233,6 +286,7 @@ export function createHostCua({
       if (status.mode !== 'off') return
       if (backend === 'gui-kit') {
         phase = why === 'expired' ? 'off' : phase === 'starting' ? 'error' : 'off'
+        clearServiceState()
         // TTL 到期或系统停用：释放服务端租约（失败只是让它按 TTL 自然过期）。
         void revokeActiveLease(why === 'expired' ? 'ttl' : 'mode-change')
         if (why === 'expired') void audit({ kind: 'mode', mode: 'off', action: 'stop', actor: 'ttl', reason: 'expired' })
@@ -297,7 +351,14 @@ export function createHostCua({
   function status() {
     mode.tick()
     const ms = mode.status()
-    if (backend === 'gui-kit' && ms.mode !== 'off' && !serviceState) void refreshServiceState()
+    if (backend === 'gui-kit') {
+      if (ms.mode === 'off') {
+        clearServiceState()
+      } else if (now() - serviceStateAt >= SERVICE_STATE_TTL_MS) {
+        // 异步刷新；本次先返回缓存，下一次轮询就能看到驱动/服务变化。
+        void refreshServiceState()
+      }
+    }
     const out = {
       ok: true,
       mode: ms.mode,
@@ -448,34 +509,53 @@ export function createHostCua({
     }
   }
 
+  /** 本机状态机的剩余 TTL；gui-kit 再用它做第二道到期闸。 */
+  function leaseTtlNow() {
+    const remaining = Math.floor(Number(mode.status().remainingMs))
+    return Number.isFinite(remaining) && remaining > 0 ? remaining : ttlMs
+  }
+
   /**
-   * gui-kit 后端：签发租约。本地状态机先把 mode 置为 observe/managed，
-   * 失败时立刻退回 off（fail closed）；TTL 取本机状态机的剩余时间。
+   * 签发租约；签发期间用户可能已经切走/关掉模式，所以回来时必须复核。
+   * 竞态下新租约立即撤销，不写成 activeLeaseId。
    */
-  async function startGuiKitLease({ leaseMode, actor }) {
-    phase = 'starting'
-    lastError = ''
+  async function mintGuiKitLease({ leaseMode, actor }) {
     // observe -> managed 不能原地升级；先撤掉旧租约，再签新的。
     if (activeLeaseId) await revokeActiveLease('restart')
-    const remaining = Math.floor(Number(mode.status().remainingMs))
-    const leaseTtl = Number.isFinite(remaining) && remaining > 0 ? remaining : ttlMs
+    const created = await guiKitClient().createLease(
+      buildLeaseSpec({ leaseMode, actor, ttlMs: leaseTtlNow() }),
+    )
+    const lease = created?.lease ?? created
+    const id = String(lease?.id ?? '')
+    if (!id) {
+      throw Object.assign(new Error('gui-kit did not return a lease id'), { code: 'GUI_KIT_UNAVAILABLE' })
+    }
+    if (disposed || mode.status().mode !== leaseMode) {
+      const code = await revokeWithDeadline(id)
+      if (code && code !== 'GUI_KIT_UNAVAILABLE') log(`[host-cua] 撤销竞态租约失败：${code}`)
+      return { ok: false, code: 'MODE_CHANGED' }
+    }
+    activeLeaseId = id
+    phase = 'on'
+    resetActions()
+    await refreshServiceState()
+    return { ok: true }
+  }
+
+  /** managed：签不下来就回 off，fail closed。 */
+  async function startManagedGuiKitLease(actor) {
+    phase = 'starting'
+    lastError = ''
     try {
-      const created = await guiKitClient().createLease(
-        buildLeaseSpec({ leaseMode, actor, ttlMs: leaseTtl }),
-      )
-      const lease = created?.lease ?? created
-      const id = String(lease?.id ?? '')
-      if (!id) {
-        throw Object.assign(new Error('gui-kit did not return a lease id'), { code: 'GUI_KIT_UNAVAILABLE' })
+      const out = await mintGuiKitLease({ leaseMode: 'managed', actor })
+      if (!out.ok) {
+        phase = mode.status().mode === 'off' ? 'off' : 'error'
+        return { ok: false, code: out.code, status: status() }
       }
-      activeLeaseId = id
-      phase = 'on'
-      resetActions()
-      await refreshServiceState()
       return { ok: true, status: status() }
     } catch (err) {
       activeLeaseId = ''
-      serviceState = null
+      clearServiceState()
       const code = guiKitCode(err)
       lastError = code === 'GUI_KIT_UNAVAILABLE'
         ? 'GUI_KIT_UNAVAILABLE'
@@ -488,6 +568,34 @@ export function createHostCua({
     }
   }
 
+  /**
+   * observe：授权在本地（look_window 走 PrintWindow）。租约只是 best-effort；
+   * 服务不可达时保持 observe，不让本地看窗口的能力被 gui-kit 拖死。
+   */
+  async function startObserveGuiKitLease(actor) {
+    phase = 'starting'
+    lastError = ''
+    try {
+      const out = await mintGuiKitLease({ leaseMode: 'observe', actor })
+      if (!out.ok) {
+        phase = mode.status().mode === 'off' ? 'off' : 'on'
+        return { ok: false, code: out.code, status: status() }
+      }
+      return { ok: true, status: status() }
+    } catch (err) {
+      activeLeaseId = ''
+      clearServiceState()
+      const code = guiKitCode(err)
+      serviceOutage = code === 'GUI_KIT_UNAVAILABLE'
+      lastError = code === 'GUI_KIT_UNAVAILABLE'
+        ? 'GUI_KIT_UNAVAILABLE'
+        : String(err?.message ?? code).slice(0, 300)
+      phase = 'error'
+      void audit({ kind: 'mode', mode: 'observe', action: 'degraded', reason: lastError })
+      return { ok: true, status: status() }
+    }
+  }
+
   async function setModeGuiKit({ next, actor }) {
     const changed = mode.setMode({ mode: next, actor })
     if (!changed.ok) return changed
@@ -495,6 +603,7 @@ export function createHostCua({
     if (next === 'off') {
       phase = 'off'
       resetActions()
+      clearServiceState()
       const pending = revokeActiveLease('manual')
       void audit({ kind: 'mode', mode: 'off', action: 'stop', actor, reason: 'manual' })
       await pending
@@ -502,10 +611,10 @@ export function createHostCua({
     }
     if (next === 'observe') {
       void audit({ kind: 'mode', mode: 'observe', action: 'start', actor })
-      return startGuiKitLease({ leaseMode: 'observe', actor })
+      return startObserveGuiKitLease(actor)
     }
     void audit({ kind: 'mode', mode: 'managed', action: 'start', actor })
-    return startGuiKitLease({ leaseMode: 'managed', actor })
+    return startManagedGuiKitLease(actor)
   }
 
   function targetOf(args = {}) {
@@ -516,9 +625,12 @@ export function createHostCua({
     }
   }
 
-  /** v1 永远 background；显式 foreground 原样转发（租约模式会再拒绝）。 */
+  /** v1 的四个工具只投后台；显式 foreground 直接拒绝，不静默降级。 */
   function deliveryOf(args = {}) {
-    return args.delivery_mode === 'foreground' ? 'foreground' : 'background'
+    if (args.delivery_mode === 'foreground') {
+      throw Object.assign(new Error('foreground delivery is not supported'), { code: 'MODE_DENIED' })
+    }
+    return 'background'
   }
 
   /** 驱动风格入参 → gui-kit 能力名/参数。 */
@@ -644,7 +756,7 @@ export function createHostCua({
     }
   }
 
-  function callGuiKit(tool, args = {}) {
+  function callGuiKit(tool, args = {}, { timeoutMs } = {}) {
     if (!ALLOWED_DRIVER_TOOLS.includes(tool)) {
       return Promise.reject(Object.assign(new Error('TOOL_NOT_ALLOWED'), { code: 'TOOL_NOT_ALLOWED' }))
     }
@@ -656,7 +768,7 @@ export function createHostCua({
     const started = now()
     const run = async () => {
       const mapped = mapGuiKitCall(tool, args)
-      const value = await guiKitClient().call(mapped.name, mapped.args)
+      const value = await guiKitClient().call(mapped.name, mapped.args, { timeoutMs })
       // gui-kit 已经在服务端记预算；这里只更新展示计数，不再拦一次。
       if (isInput) {
         actions.count += 1
@@ -679,6 +791,8 @@ export function createHostCua({
           // 服务不可达或租约已死：本地授权立即 fail closed。
           activeLeaseId = ''
           serviceState = null
+          serviceStateAt = 0
+          serviceOutage = code === 'GUI_KIT_UNAVAILABLE'
           lastError = code
           try { mode.setMode({ mode: 'off', actor: 'system' }) } catch { /* ignore */ }
           phase = 'error'
@@ -730,7 +844,7 @@ export function createHostCua({
   }
 
   function call(tool, args = {}, { timeoutMs } = {}) {
-    if (backend === 'gui-kit') return callGuiKit(tool, args)
+    if (backend === 'gui-kit') return callGuiKit(tool, args, { timeoutMs })
     if (!ALLOWED_DRIVER_TOOLS.includes(tool)) {
       return Promise.reject(Object.assign(new Error('TOOL_NOT_ALLOWED'), { code: 'TOOL_NOT_ALLOWED' }))
     }
@@ -780,7 +894,10 @@ export function createHostCua({
   function dispose() {
     disposed = true
     stopClient()
-    if (backend === 'gui-kit') void revokeActiveLease('dispose')
+    if (backend === 'gui-kit') {
+      clearServiceState()
+      void revokeActiveLease('dispose')
+    }
     try { mode.dispose() } catch { /* ignore */ }
     phase = 'off'
   }
