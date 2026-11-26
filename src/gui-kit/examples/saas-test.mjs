@@ -22,15 +22,29 @@
  * 断言（以及 wait_for 的条件）支持：exists / text / url_contains /
  * title_contains。`step` 从 1 开始编号，对应 `plan.steps` 的位置。
  *
- * `runPlan` 在 `plan.url` 上先导航，再做一次基线快照（让 plan 里的 ref
- * 成为“最新快照”的 ref），然后逐步执行、每步截图并评估该步的断言。断言
- * 失败或动作报错都会停下、保留失败截图，并写入 `report.json`。
+ * ref 会在动作前对“当前快照”解析：
+ *   - `p<snapshot>:<index>`：前缀改写成当前快照 id，保留 index；该 index
+ *     不在当前快照时返回 `TARGET_GONE`。
+ *   - `name:<exact>` 或裸字符串：按元素 name 精确匹配，使用它当前的 ref；
+ *     找不到时返回 `TARGET_GONE`。
+ * 断言/等待条件里的 ref 也按同样规则解析；解析不到就是断言失败。
+ *
+ * `runPlan` 在 `plan.url` 上先导航，再做一次基线快照（让 ref 指向当前
+ * 快照），然后逐步执行、每步截图并评估该步的断言。断言失败或动作报错都
+ * 会停下、保留失败截图，并写入 `report.json`。setup 阶段失败时，若已有
+ * target，也会补一张 step 0 的 `setup` 证据截图。
+ *
+ * `detail` 默认 `full`，会保留元素 name/value（即不脱敏正文），文本断言
+ * 依赖这一点；改成 `structure`/`none` 时正文会被脱敏，且服务端会拒绝
+ * `screenshot:true`。本示例不会私自把调用者的 detail 改成 full。
  *
  * 报告不会包含 `type.text` 的原文：计划副本里的输入文本会替换为
- * `[redacted]`。
+ * `[redacted]`，`error.message` 里出现的已知输入文本也会被替换。
  *
- * CLI：
- *   node examples/saas-test.mjs <plan.json> --lease <secret> --url <service> [--out <dir>]
+ * CLI（推荐用环境变量或 stdin 传 lease，避免出现在进程参数里）：
+ *   GUI_KIT_LEASE=… node examples/saas-test.mjs <plan.json> --url <service> [--out <dir>]
+ *   printf '%s' "$SECRET" | node examples/saas-test.mjs <plan.json> --url <service>
+ * 为了兼容仍支持 `--lease <secret>`。
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -42,9 +56,11 @@ import { GuiError } from '../lib/errors.js'
 
 const SUPPORTED_ACTIONS = new Set(['navigate', 'click', 'type', 'select', 'upload', 'wait_for'])
 const CONDITION_KINDS = new Set(['exists', 'text', 'url_contains', 'title_contains'])
+const DETAILS = new Set(['full', 'structure', 'image', 'none'])
 const REDACTED = '[redacted]'
 const DEFAULT_TIMEOUT_MS = 5000
 const DEFAULT_INTERVAL_MS = 100
+const PREFIXED_REF = /^p\d+:(.+)$/
 
 function bad(message) {
   throw new GuiError('BAD_ARGS', message)
@@ -65,8 +81,13 @@ function requireText(value, name, { allowEmpty = false } = {}) {
   return value
 }
 
-function optionalPositive(value, name, fallback) {
-  if (value === undefined || value === null) return fallback
+/**
+ * Normalize a duration: only `undefined` takes the fallback. `null`, NaN,
+ * negatives and non-numbers are rejected instead of silently becoming a
+ * default (a JSON `null` must not disable the wait timeout).
+ */
+function normalizeDuration(value, name, fallback) {
+  if (value === undefined) return fallback
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     bad(`${name} must be a non-negative finite number`)
   }
@@ -125,8 +146,8 @@ function validateStep(step, index) {
       break
     case 'wait_for': {
       requireCondition(step, label)
-      optionalPositive(step.timeoutMs, `${label}.timeoutMs`, DEFAULT_TIMEOUT_MS)
-      const interval = optionalPositive(step.intervalMs, `${label}.intervalMs`, DEFAULT_INTERVAL_MS)
+      normalizeDuration(step.timeoutMs, `${label}.timeoutMs`, DEFAULT_TIMEOUT_MS)
+      const interval = normalizeDuration(step.intervalMs, `${label}.intervalMs`, DEFAULT_INTERVAL_MS)
       if (interval <= 0) bad(`${label}.intervalMs must be greater than zero`)
       break
     }
@@ -190,10 +211,44 @@ function elementHasText(element, text) {
 }
 
 /**
+ * Resolve a plan ref against one snapshot.
+ *
+ * `p<snapshot>:<index>` is re-prefixed with the current snapshot id while
+ * keeping the element index. Anything else (`name:<exact>` or a bare string)
+ * is an exact element-name lookup. Returns the live ref or null.
+ */
+function resolveRef(snapshot, ref) {
+  const text = typeof ref === 'string' ? ref.trim() : ''
+  if (!text) return null
+  const elements = Array.isArray(snapshot?.elements) ? snapshot.elements : []
+  const prefixed = PREFIXED_REF.exec(text)
+  if (prefixed) {
+    const snapshotId = snapshotIdOf(snapshot)
+    if (!snapshotId) return null
+    const resolved = `${snapshotId}:${prefixed[1]}`
+    return elements.some((element) => element?.ref === resolved) ? resolved : null
+  }
+  const name = text.startsWith('name:') ? text.slice('name:'.length) : text
+  if (!name) return null
+  const match = elements.find((element) => element?.name === name)
+  return isNonEmptyString(match?.ref) ? match.ref : null
+}
+
+/** Resolve an action's ref or fail `TARGET_GONE` before any action call. */
+function resolveStepRef(step, snapshot) {
+  const resolved = resolveRef(snapshot, step.ref)
+  if (!resolved) {
+    throw new GuiError('TARGET_GONE', `ref ${step.ref} is not present in the current snapshot`)
+  }
+  return resolved
+}
+
+/**
  * Evaluate one `exists`/`text`/`url_contains`/`title_contains` condition
- * against the latest snapshot. Text matches the snapshot's (possibly redacted)
- * name/value fields; a full-detail snapshot therefore matches real text while
- * a structure snapshot only matches what survived redaction.
+ * against the latest snapshot. A condition ref is resolved against that same
+ * snapshot first; text matches the snapshot's (possibly redacted) name/value
+ * fields, so a full-detail snapshot matches real text while a structure
+ * snapshot only matches what survived redaction.
  */
 function evaluateCondition(condition, snapshot) {
   const { kind } = condition
@@ -203,19 +258,23 @@ function evaluateCondition(condition, snapshot) {
   if (condition.text !== undefined) result.text = condition.text
 
   switch (kind) {
-    case 'exists':
-      result.ok = elements.some((element) => element?.ref === condition.ref)
+    case 'exists': {
+      const resolved = resolveRef(snapshot, condition.ref)
+      result.ok = resolved !== null
       result.message = result.ok
         ? `ref ${condition.ref} is present`
         : `ref ${condition.ref} is missing`
       break
+    }
     case 'text': {
-      const scoped = condition.ref === undefined
-        ? elements
-        : elements.filter((element) => element?.ref === condition.ref)
-      if (condition.ref !== undefined && scoped.length === 0) {
-        result.message = `ref ${condition.ref} is missing`
-        break
+      let scoped = elements
+      if (condition.ref !== undefined) {
+        const resolved = resolveRef(snapshot, condition.ref)
+        if (!resolved) {
+          result.message = `ref ${condition.ref} is missing`
+          break
+        }
+        scoped = elements.filter((element) => element?.ref === resolved)
       }
       result.ok = scoped.some((element) => elementHasText(element, condition.text))
       result.message = result.ok
@@ -257,6 +316,23 @@ function sanitizePlan(plan) {
   return copy
 }
 
+/** Every non-empty `type.text` in the plan, longest first for safe replacing. */
+function typedSecrets(plan) {
+  return (plan.steps ?? [])
+    .filter((step) => step?.action === 'type' && isNonEmptyString(step.text))
+    .map((step) => step.text)
+    .sort((left, right) => right.length - left.length)
+}
+
+/** Keep known typed secrets out of free-form report text (e.g. error messages). */
+function scrubSecrets(text, secrets) {
+  let output = String(text ?? '')
+  for (const secret of secrets) {
+    if (secret) output = output.split(secret).join(REDACTED)
+  }
+  return output
+}
+
 function browserArgs(plan) {
   const mode = plan.mode ?? 'isolated_named'
   const args = { mode }
@@ -276,6 +352,10 @@ function browserArgs(plan) {
  * @param {(ms: number) => Promise<void>} [options.sleep] Sleep override.
  * @param {number} [options.timeoutMs] Default wait_for timeout (5000).
  * @param {number} [options.intervalMs] Default wait_for poll interval (100).
+ * @param {'full'|'structure'|'image'|'none'} [options.detail] Snapshot detail
+ *   forwarded verbatim. Defaults to `full`, which keeps element name/value text
+ *   (needed for text assertions). `structure`/`none` redact body text and
+ *   cannot take a step screenshot; this runner never rewrites it to `full`.
  * @returns {Promise<{ ok: boolean, reportPath: string, steps: object[], report: object }>}
  */
 export async function runPlan({
@@ -286,24 +366,33 @@ export async function runPlan({
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   intervalMs = DEFAULT_INTERVAL_MS,
+  detail = 'full',
 } = {}) {
   validateClient(client)
   if (!isNonEmptyString(outDir)) bad('runPlan requires an outDir')
   const assertGroups = validatePlan(plan)
-  optionalPositive(timeoutMs, 'timeoutMs', DEFAULT_TIMEOUT_MS)
-  optionalPositive(intervalMs, 'intervalMs', DEFAULT_INTERVAL_MS)
-  if (intervalMs <= 0) bad('intervalMs must be greater than zero')
+  if (!DETAILS.has(detail)) bad(`detail must be one of ${[...DETAILS].join(', ')}`)
+  const waitTimeout = normalizeDuration(timeoutMs, 'timeoutMs', DEFAULT_TIMEOUT_MS)
+  const waitInterval = normalizeDuration(intervalMs, 'intervalMs', DEFAULT_INTERVAL_MS)
+  if (waitInterval <= 0) bad('intervalMs must be greater than zero')
   if (typeof now !== 'function') bad('now must be a function')
   if (typeof sleep !== 'function') bad('sleep must be a function')
 
   const startedAt = new Date().toISOString()
   const steps = []
+  const secrets = typedSecrets(plan)
   let ok = true
   let error = null
   let target = plan.target ?? null
+  let currentSnapshot = null
 
+  /** One snapshot call; a requested image must actually carry a media path. */
   async function takeSnapshot({ screenshot }) {
-    return client.call('web.snapshot', { target, detail: 'full', screenshot })
+    const snapshot = await client.call('web.snapshot', { target, detail, screenshot })
+    if (screenshot && imagePathOf(snapshot) === null) {
+      throw new GuiError('CAPTURE_INVALID', 'web.snapshot returned no image path')
+    }
+    return snapshot
   }
 
   /** Capture evidence after a failure, swallowing a second failure. */
@@ -319,15 +408,20 @@ export async function runPlan({
   }
 
   async function waitFor(step) {
-    const limit = optionalPositive(step.timeoutMs, 'timeoutMs', timeoutMs)
-    const interval = optionalPositive(step.intervalMs, 'intervalMs', intervalMs)
+    const limit = normalizeDuration(step.timeoutMs, 'timeoutMs', waitTimeout)
+    const interval = normalizeDuration(step.intervalMs, 'intervalMs', waitInterval)
     if (interval <= 0) bad('wait_for intervalMs must be greater than zero')
+    // The iteration cap makes a frozen/injected clock terminate even when the
+    // clock never advances.
+    const maxIterations = Math.ceil(limit / interval) + 1
 
     const start = now()
+    let attempts = 0
     for (;;) {
+      attempts += 1
       const snapshot = await takeSnapshot({ screenshot: false })
       if (evaluateCondition(step, snapshot).ok) return
-      if (now() - start >= limit) {
+      if (attempts >= maxIterations || now() - start >= limit) {
         throw new GuiError(
           'NOT_FOUND',
           `wait_for timed out after ${limit}ms: ${step.kind} ${step.ref ?? step.text ?? ''}`.trim(),
@@ -366,9 +460,11 @@ export async function runPlan({
     }
 
     // The initial navigation invalidates every ref; a baseline snapshot makes
-    // plan refs "fresh" for the first input step without adding a plan step.
+    // the plan's refs resolvable for the first input step without adding a
+    // plan step. Later steps resolve against the snapshot taken after the
+    // previous step.
     await client.call('web.navigate', { target, url: plan.url })
-    await takeSnapshot({ screenshot: false })
+    currentSnapshot = await takeSnapshot({ screenshot: false })
 
     for (const [index, step] of plan.steps.entries()) {
       const stepNo = index + 1
@@ -383,10 +479,18 @@ export async function runPlan({
       steps.push(entry)
 
       try {
-        if (step.action === 'wait_for') await waitFor(step)
-        else await performAction(step)
+        if (step.action === 'wait_for') {
+          await waitFor(step)
+        } else if (step.action !== 'navigate') {
+          // Resolve the ref against the snapshot the previous step produced.
+          const resolved = { ...step, ref: resolveStepRef(step, currentSnapshot) }
+          await performAction(resolved)
+        } else {
+          await performAction(step)
+        }
 
         const snapshot = await takeSnapshot({ screenshot: true })
+        currentSnapshot = snapshot
         entry.snapshotId = snapshotIdOf(snapshot)
         entry.screenshot = imagePathOf(snapshot)
 
@@ -411,6 +515,26 @@ export async function runPlan({
   } catch (failure) {
     error = errorInfo(failure)
     ok = false
+    // Setup failures (browser/navigate/baseline) still get one evidence shot
+    // when a target already exists. Step 0 never collides with plan steps.
+    const setup = {
+      step: 0,
+      action: 'setup',
+      target,
+      snapshotId: '',
+      screenshot: null,
+      assertion: null,
+    }
+    if (target) {
+      try {
+        const snapshot = await takeSnapshot({ screenshot: true })
+        setup.snapshotId = snapshotIdOf(snapshot)
+        setup.screenshot = imagePathOf(snapshot)
+      } catch {
+        // A screenshot can fail for the same reason setup did; keep the error.
+      }
+    }
+    steps.push(setup)
   }
 
   const finishedAt = new Date().toISOString()
@@ -423,7 +547,12 @@ export async function runPlan({
     startedAt,
     finishedAt,
   }
-  if (error) report.error = error
+  if (error) {
+    report.error = {
+      code: error.code,
+      message: scrubSecrets(error.message, secrets),
+    }
+  }
   writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`)
 
   return { ok, reportPath, steps, report }
@@ -447,16 +576,31 @@ function parseCliArgs(argv) {
       throw new Error(`unexpected argument: ${arg}`)
     }
   }
-  if (!options.planPath) throw new Error('usage: saas-test.mjs <plan.json> --lease <secret> --url <service> [--out <dir>]')
-  if (!options.lease) throw new Error('missing --lease <secret>')
+  if (!options.planPath) {
+    throw new Error(
+      'usage: saas-test.mjs <plan.json> --url <service> [--out <dir>] '
+      + '(lease from GUI_KIT_LEASE, stdin, or --lease <secret>)',
+    )
+  }
   if (!options.url) throw new Error('missing --url <service>')
   return options
+}
+
+/** Read a lease secret from stdin when it is piped; a TTY is never read. */
+async function readLeaseFromStdin() {
+  if (process.stdin.isTTY) return ''
+  let text = ''
+  for await (const chunk of process.stdin) text += chunk
+  return text.trim()
 }
 
 async function main(argv) {
   const options = parseCliArgs(argv)
   const plan = JSON.parse(readFileSync(options.planPath, 'utf8'))
-  const client = createClient({ url: options.url, lease: options.lease })
+  // Prefer the environment or piped stdin so the secret stays out of argv.
+  const lease = options.lease || process.env.GUI_KIT_LEASE || await readLeaseFromStdin()
+  if (!lease) throw new Error('missing lease: set GUI_KIT_LEASE, pipe it on stdin, or use --lease <secret>')
+  const client = createClient({ url: options.url, lease })
   const result = await runPlan({ client, plan, outDir: options.outDir })
   if (result.ok) {
     console.log(`ok: ${result.reportPath}`)
