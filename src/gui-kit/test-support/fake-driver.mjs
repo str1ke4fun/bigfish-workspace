@@ -2,10 +2,8 @@
 /**
  * fake-driver.mjs —— test double for `cua-driver.exe mcp --direct`.
  *
- * NOTE: `node --test` treats every file under test/ as a test, so the runner
- * would launch this fixture and wait on stdin forever. When the runner does
- * that NODE_TEST_CONTEXT is set; exit immediately. Client tests spawn this
- * script with a clean env, so the variable is absent in real driver runs.
+ * Lives under test-support/ (not test/) so `node --test` does not discover and
+ * run it as a test file. Client tests spawn it explicitly.
  *
  * Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and implements just
  * enough of MCP for the client tests: initialize, tools/list, tools/call.
@@ -16,8 +14,6 @@
  *   - test_slow: replies after 500ms (used with a shorter timeoutMs)
  *   - test_exit: exits the process without replying
  */
-
-if (process.env.NODE_TEST_CONTEXT) process.exit(0)
 
 const PROTOCOL_VERSION = '2025-06-18'
 const SLOW_REPLY_MS = 500

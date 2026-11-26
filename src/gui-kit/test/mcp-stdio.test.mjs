@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { createMcpStdioClient } from '../lib/mcp-stdio.js'
 
-const fakeDriver = fileURLToPath(new URL('./fake-driver.mjs', import.meta.url))
+const fakeDriver = fileURLToPath(new URL('../test-support/fake-driver.mjs', import.meta.url))
 const clientInfo = { name: 'gui-kit-test', version: '0.0.0' }
 
 // Spawn the fake driver with the current Node binary and always dispose it so
