@@ -347,7 +347,8 @@ systemctl --user status gui-kit.service
 
 - **`workspace.close` 只释放归属，不关进程。** 驱动上限里没有窗口关闭工具（`kill_app` 被刻意排除），所以它只把本租约启动/绑定的目标从归属表里移除，返回 `{ ok: true, closed: false, limited: "window_close_unavailable" | "tab_close_unavailable" }`。别把它当杀进程。
 - **`record.start` 必须显式给驱动侧目录。** `directory`（或 `output_dir`）必须是绝对 POSIX 或盘符路径，且已经存在；gui-kit 不会替你创建或猜一个目录。
-- **`displayScope` 默认 `none`。** 整屏截图需要在租约里显式写 `primary`、`any` 或对应 display id，否则 `display.snapshot` 是 `MODE_DENIED`；按窗口截图不受这个限制。
+- **`detail` 只能收窄，不能放宽。** 租约里的 `detail`/`defaultDetail` 是天花板：调用方可以在每次 `observe.snapshot`/`web.snapshot` 里请求更低的等级（含 `none`），但请求高于授予等级，或跨族（`structure`↔`image`），一律 `MODE_DENIED`。`frames.start` 和 `web.state` 同样按授予等级执行：`structure`/`none` 不产生帧和截图。`targets.list` 只有 `full` 才显示窗口标题。
+- **`displayScope` 默认 `none`，且整屏截图还需要 `image`/`full` 细度。** 整屏截图需要在租约里显式写 `primary`、`any` 或对应 display id，同时 `detail.display`（或 `defaultDetail`）必须是 `image`/`full`，否则 `display.snapshot` 是 `MODE_DENIED`；按窗口截图受窗口租约的 detail 约束，不受 displayScope 限制。
 - **前台输入只属于 `exclusive`。** `managed`/`observe` 传 `delivery: "foreground"` 一律 `MODE_DENIED`，不会自动降级成后台；后台不可用时驱动如实返回 `background_unavailable`。
 - **`web.dialog` 只支持 accept/dismiss。** 不支持任意按钮、输入内容或读取完整对话框文本。
 - **真实驱动/浏览器的字段名仍是推断值。** 目前的映射基于驱动 MCP 的既有形状和离线测试；真机验收前，窗口/浏览器结果里的部分字段（例如 bounds、capture/element 字段、下载文件名形状）可能还需要按实际驱动输出校准。

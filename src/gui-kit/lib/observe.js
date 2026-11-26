@@ -18,8 +18,14 @@
  * media store and only `{ path, width, height }` is returned.
  */
 
+import { rememberCapture } from './captures.js'
 import { GuiError } from './errors.js'
-import { DETAILS, resolveDetail } from './policy.js'
+import {
+  DETAILS,
+  detailAllowsImage,
+  effectiveDetail,
+  resolveDetail,
+} from './policy.js'
 import { findWindowTarget } from './targets.js'
 
 /** Defaults chosen by the host-CUA v1 verification (spec §6.2, D3). */
@@ -179,6 +185,19 @@ export function redactElements(elements, detail = 'structure') {
     out.push(row)
   }
   return out
+}
+
+/**
+ * Client-side substring filter over already-redacted rows. Used below `full`
+ * so a `query` never reaches the driver as a substring oracle.
+ */
+function filterElementsByQuery(elements, query) {
+  const needle = asString(query).trim().toLowerCase()
+  if (!needle) return elements
+  return elements.filter((element) => (
+    asString(element?.name).toLowerCase().includes(needle)
+    || asString(element?.role).toLowerCase().includes(needle)
+  ))
 }
 
 /** Parse JSON text blocks, the fallback shape used by older transports. */
@@ -471,18 +490,23 @@ async function captureWindow({
     throw new GuiError('BAD_ARGS', 'snapshot with a screenshot requires media.saveImage')
   }
 
+  const elementBudget = normalizeMaxElements(maxElements)
   const args = {
     pid: window.pid,
     window_id: window.windowId,
     include_accessibility_tree: wantedTree,
     include_screenshot: wantedImage,
-    max_elements: normalizeMaxElements(maxElements),
+    max_elements: elementBudget,
   }
   if (wantedTree) args.tree_format = 'elements'
   if (wantedImage) args.max_image_dimension = normalizeMaxDimension(maxDimension)
   const includeQuery = query !== undefined && query !== null && asString(query) !== ''
   const includeSince = since !== undefined && since !== null && asString(since) !== ''
-  if (includeQuery) args.query = asString(query)
+  // A driver-side `query` is a substring oracle: row presence/count would reveal
+  // body text that `structure` deliberately redacts. Forward it only at `full`;
+  // other levels filter the *redacted* rows client-side (same rule as `find`).
+  const forwardQuery = includeQuery && level === 'full'
+  if (forwardQuery) args.query = asString(query)
   if (includeSince) args.since = asString(since)
 
   const result = await callDriver(driver, 'get_window_state', args)
@@ -492,18 +516,28 @@ async function captureWindow({
   let rawElements = []
   if (wantedTree) {
     rawElements = normalizeElements(state.elements, 'uia')
+    // A tree the driver truncated, or one that filled the requested element
+    // budget, may be missing elements that actually exist. Never let it become
+    // the cached tree: `find`/`verify` would answer from a partial view.
+    const truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
+      || (elementBudget > 0 && rawElements.length >= elementBudget)
     // Only a canonical, unfiltered tree read may become the cached tree: a
     // driver-side `query` returns a filtered subset, a `since` read returns a
     // diff, and an empty/absent elements field carries no tree. None of them
     // may replace a good entry.
-    const canonical = !includeQuery
+    const canonical = !forwardQuery
       && !includeSince
+      && !truncated
       && Array.isArray(state.elements)
       && state.elements.length > 0
     if (canonical) {
       rememberSnapshot(window, rawElements, state.snapshot_id ?? state.snapshotId)
     }
     snap.elements = redactElements(rawElements, level)
+    if (includeQuery && !forwardQuery) {
+      snap.elements = filterElementsByQuery(snap.elements, query)
+    }
+    snap.truncated = truncated
   }
 
   if (wantedImage) {
@@ -524,8 +558,7 @@ async function captureWindow({
   snap.display = asString(state.display) || null
   snap.snapshotId = asString(state.snapshot_id ?? state.snapshotId)
   snap.captureId = asString(state.capture_id ?? state.captureId)
-  snap.truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
-  return { snapshot: snap, rawElements }
+  return { snapshot: snap, rawElements, window }
 }
 
 /**
@@ -563,12 +596,8 @@ export async function snapshot({
 
   const window = await findWindowTarget(driver, target, lease?.apps)
 
-  const level = detail === undefined || detail === null
-    ? resolveDetail(lease, window.app)
-    : detail
-  if (!DETAILS.includes(level)) {
-    throw new GuiError('BAD_ARGS', `unknown detail: ${String(level)}`)
-  }
+  // The lease grant is the ceiling: a caller may narrow but never widen.
+  const level = effectiveDetail(lease, window.app, detail)
 
   const { snapshot: snap } = await captureWindow({
     driver,
@@ -581,6 +610,15 @@ export async function snapshot({
     since,
     media,
   })
+  if (snap.image && snap.captureId) {
+    rememberCapture({
+      captureId: snap.captureId,
+      leaseId: lease?.id,
+      target: { kind: 'window', pid: window.pid, windowId: window.windowId },
+      width: snap.image.width,
+      height: snap.image.height,
+    })
+  }
   return snap
 }
 
@@ -615,6 +653,12 @@ export async function displaySnapshot({ driver, lease, media, maxDimension } = {
   const requested = 'primary'
   if (!displayAllowed(lease, requested)) {
     throw new GuiError('MODE_DENIED', 'lease does not allow display capture')
+  }
+  // A display frame is pixels, so the lease must also grant an image-capable
+  // detail. `displayScope` says *which* display; detail says *whether* pixels
+  // may leave at all. Both are ceilings.
+  if (!detailAllowsImage(effectiveDetail(lease, 'display'))) {
+    throw new GuiError('MODE_DENIED', 'lease detail does not allow display pixels')
   }
 
   const limit = normalizeMaxDimension(maxDimension)
@@ -748,7 +792,7 @@ function tagSnapshotId(rows, snapshotId) {
  */
 async function snapshotView({ driver, lease, target }) {
   const window = await findWindowTarget(driver, target, lease?.apps)
-  const level = resolveDetail(lease, window.app)
+  const level = effectiveDetail(lease, window.app)
 
   if (level === 'none' || level === 'image') {
     return {
@@ -757,17 +801,20 @@ async function snapshotView({ driver, lease, target }) {
       snapshotId: '',
       level,
       minimized: window.minimized,
+      truncated: false,
     }
   }
 
   const cached = cachedSnapshot(window)
   if (cached) {
+    // Only canonical, non-truncated trees are ever cached.
     return {
       tree: true,
       elements: cached.elements,
       snapshotId: cached.snapshotId,
       level,
       minimized: window.minimized,
+      truncated: false,
     }
   }
 
@@ -783,6 +830,7 @@ async function snapshotView({ driver, lease, target }) {
     snapshotId: snap.snapshotId,
     level,
     minimized: window.minimized,
+    truncated: Boolean(snap.truncated),
   }
 }
 
@@ -943,6 +991,15 @@ export async function verify({ driver, lease, target, predicates } = {}) {
       kind: predicate.kind,
       ok: false,
       code: 'DETAIL_NONE',
+    })), view.snapshotId)
+  }
+  // A truncated tree may be missing elements that exist; answering `TARGET_GONE`
+  // from it would be a false negative. Refuse the whole assertion set instead.
+  if (view.truncated) {
+    return tagSnapshotId(normalized.map((predicate) => ({
+      kind: predicate.kind,
+      ok: false,
+      code: 'SNAPSHOT_TRUNCATED',
     })), view.snapshotId)
   }
 

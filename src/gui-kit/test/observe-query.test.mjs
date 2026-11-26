@@ -476,7 +476,10 @@ test('a new canonical tree snapshot replaces the cached one', async () => {
 })
 
 test('filtered, diff and empty snapshots never poison or replace the cached tree', async () => {
-  // snapshot({ query }) returns a filtered subset; it must not become the cache.
+  // snapshot({ query }) at `full` returns a driver-filtered subset; it must not
+  // become the cache. (Below `full` the query is filtered client-side and never
+  // forwarded — covered in observe.test.mjs.)
+  const fullLease = { ...MANAGED_LEASE, defaultDetail: 'full' }
   const queryDriver = fakeDriver({
     windows: [windowOf(98)],
     handler: (args) => (args.query
@@ -492,9 +495,10 @@ test('filtered, diff and empty snapshots never poison or replace the cached tree
   await snapshot({ driver: queryDriver, lease: MANAGED_LEASE, target: queryTarget, detail: 'structure' })
   const filtered = await snapshot({
     driver: queryDriver,
-    lease: MANAGED_LEASE,
+    lease: fullLease,
     target: queryTarget,
-    detail: 'structure',
+    detail: 'full',
+    screenshot: false,
     query: 'Save',
   })
   assert.deepEqual(filtered.elements.map((element) => element.ref), ['q:1'])
@@ -552,6 +556,55 @@ test('filtered, diff and empty snapshots never poison or replace the cached tree
     query: 'edit',
   })
   assert.deepEqual(afterEmpty.map((element) => element.ref), ['s1:3'])
+})
+
+test('truncated trees are marked, never cached, and verify refuses them', async () => {
+  let truncated = true
+  const driver = fakeDriver({
+    windows: [windowOf(108)],
+    handler: () => ({
+      structuredContent: { snapshot_id: 'st', truncated, elements: ELEMENTS.map((row) => ({ ...row })) },
+    }),
+  })
+  const target = targetOf(108)
+
+  const first = await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
+  assert.equal(first.truncated, true)
+  // Answering `TARGET_GONE` from a partial tree would be a false negative.
+  assert.deepEqual(
+    await verify({ driver, lease: MANAGED_LEASE, target, predicates: [{ kind: 'exists', ref: 's1:1' }] }),
+    [{ kind: 'exists', ok: false, code: 'SNAPSHOT_TRUNCATED' }],
+  )
+
+  // A good canonical read fills the cache; a later truncated read must not
+  // replace it.
+  truncated = false
+  assert.equal((await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })).length, 2)
+  assert.deepEqual(
+    await verify({ driver, lease: MANAGED_LEASE, target, predicates: [{ kind: 'exists', ref: 's1:1' }] }),
+    [{ kind: 'exists', ok: true }],
+  )
+  truncated = true
+  const second = await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
+  assert.equal(second.truncated, true)
+  assert.equal((await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })).length, 2)
+})
+
+test('a tree that fills maxElements is treated as truncated and not cached', async () => {
+  const driver = fakeDriver({ windows: [windowOf(109)] })
+  const target = targetOf(109)
+  const snap = await snapshot({
+    driver,
+    lease: MANAGED_LEASE,
+    target,
+    detail: 'structure',
+    maxElements: ELEMENTS.length,
+  })
+  assert.equal(snap.truncated, true)
+
+  const before = treeCalls(driver).length
+  await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })
+  assert.ok(treeCalls(driver).length > before, 'the truncated tree was not cached')
 })
 
 test('a recycled HWND under another app is a cache miss', async () => {

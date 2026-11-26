@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { createCapabilities, isInputCapability } from '../lib/capabilities.js'
 import { createClaims } from '../lib/claims.js'
 import {
+  rememberWebTarget,
   webClick,
   webDialog,
   webDownload,
@@ -27,21 +28,30 @@ const CDP_ELEMENTS = [
 
 let leaseSequence = 0
 
-/** Fresh lease per call so budget/claim/ref state cannot leak between tests. */
+/**
+ * Fresh lease per call so budget/claim/ref state cannot leak between tests.
+ *
+ * These tests drive the module directly, so they must register the tab the
+ * way `prepareBrowser`/`bindBrowser` would: policy is read from the
+ * server-side binding, never from caller `target.app`.
+ */
 function webLease(overrides = {}) {
   leaseSequence += 1
-  return {
+  const lease = {
     id: `lse_web_act_${leaseSequence}`,
     mode: 'managed',
     apps: { allow: ['chrome'], deny: [] },
     web: { origins: ['https://app.example.com'] },
     detail: {},
-    defaultDetail: 'structure',
+    // Most snapshot tests request `full`/`image`; grant them by default.
+    defaultDetail: 'full',
     input: {},
     defaultInput: 'allow',
     budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 5000 },
     ...overrides,
   }
+  rememberWebTarget(lease, TAB, 'chrome')
+  return lease
 }
 
 function clone(value) {
@@ -240,7 +250,7 @@ test('navigation hides the title and query/fragment at structure', async () => {
 
   const out = await webNavigate({
     driver,
-    lease: webLease(),
+    lease: webLease({ defaultDetail: 'structure' }),
     target: TAB,
     url: 'https://app.example.com/next',
   })
@@ -892,21 +902,92 @@ test('webSnapshot accepts an inline image block from the driver', async () => {
   assert.deepEqual(media.saved[0].buffer, png)
 })
 
-test('webSnapshot forwards a tree query and rejects an unknown detail', async () => {
-  const driver = fakeDriver()
+test('webSnapshot forwards a tree query only at full and filters below full', async () => {
+  // `full` may forward the driver query.
+  const fullDriver = fakeDriver()
   await webSnapshot({
-    driver,
+    driver: fullDriver,
+    lease: webLease(),
+    target: TAB,
+    detail: 'full',
+    screenshot: false,
+    query: 'Sign',
+  })
+  assert.equal(callsOf(fullDriver, 'get_browser_state')[0].args.query, 'Sign')
+
+  // Below `full` the driver query would be a substring oracle over redacted
+  // body text: never forward it; filter the redacted rows client-side.
+  const structureDriver = fakeDriver()
+  const out = await webSnapshot({
+    driver: structureDriver,
     lease: webLease(),
     target: TAB,
     detail: 'structure',
     query: 'Sign',
   })
-  assert.equal(callsOf(driver, 'get_browser_state')[0].args.query, 'Sign')
+  assert.equal('query' in callsOf(structureDriver, 'get_browser_state')[0].args, false)
+  assert.deepEqual(out.elements.map((element) => element.name), ['Sign in'])
+  assert.deepEqual(out.elements.map((element) => element.name).includes('[text:12]'), false)
 
   await assert.rejects(
-    () => webSnapshot({ driver, lease: webLease(), target: TAB, detail: 'verbose' }),
+    () => webSnapshot({ driver: fakeDriver(), lease: webLease(), target: TAB, detail: 'verbose' }),
     (err) => err.code === 'BAD_ARGS',
   )
+})
+
+test('detail only narrows: web snapshot cannot widen the lease grant', async () => {
+  const cases = [
+    ['structure', 'full'],
+    ['structure', 'image'],
+    ['image', 'structure'],
+    ['image', 'full'],
+    ['none', 'structure'],
+    ['none', 'image'],
+  ]
+  for (const [grant, requested] of cases) {
+    const driver = fakeDriver()
+    const media = tempMedia()
+    await assert.rejects(
+      () => webSnapshot({
+        driver,
+        lease: webLease({ defaultDetail: grant }),
+        target: TAB,
+        detail: requested,
+        screenshot: false,
+        media,
+      }),
+      (err) => err.code === 'MODE_DENIED',
+      `${grant} → ${requested}`,
+    )
+    assert.equal(driver.calls.length, 0, 'widening is refused before any driver traffic')
+  }
+})
+
+test('web policy comes from the bound tab app, not a spoofed target.app', async () => {
+  const driver = fakeDriver()
+  const lease = webLease({
+    defaultInput: 'deny',
+    input: { chrome: 'allow' },
+    detail: { evil: 'none' },
+    defaultDetail: 'full',
+  })
+  // The server bound this tab under a denied app. The caller sends `app: chrome`
+  // on the target, which must be ignored.
+  rememberWebTarget(lease, TAB, 'evil')
+  const spoofed = { ...TAB, app: 'chrome' }
+  await assert.rejects(
+    () => webClick({ driver, lease, target: spoofed, ref: 'p1:1' }),
+    (err) => err.code === 'DETAIL_NONE',
+  )
+  assert.equal(driver.calls.length, 0)
+
+  // Unknown tabs fail closed even when the caller names an allowed app.
+  const unknown = { kind: 'tab', browserPid: 4242, targetId: 'T-9', tabId: 'tab-unknown', app: 'chrome' }
+  await assert.rejects(
+    () => webClick({ driver, lease, target: unknown, ref: 'p1:1' }),
+    (err) => err.code === 'WEB_NOT_READY',
+  )
+  assert.equal(driver.calls.length, 0)
 })
 
 test('full captures by default and screenshot:false opts out', async () => {

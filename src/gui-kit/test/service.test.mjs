@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createService } from '../lib/service.js'
-import { createCapabilities } from '../lib/capabilities.js'
+import { createCapabilities, isObserveForbiddenCapability } from '../lib/capabilities.js'
 import { createPaths } from '../lib/config.js'
 import { GuiError } from '../lib/errors.js'
 import { createFrames } from '../lib/frames.js'
@@ -35,6 +35,8 @@ const MANAGED = {
   mode: 'managed',
   apps: { allow: ['Code'] },
   input: { Code: 'allow' },
+  // Frame-stream tests need an image-capable detail grant.
+  defaultDetail: 'image',
 }
 
 /** A buffer carrying a real PNG signature and IHDR dimensions. */
@@ -224,6 +226,69 @@ test('an observe lease cannot call input capabilities', async (t) => {
   )
   // The mode gate fires before any driver traffic.
   assert.deepEqual(driver.calls, [])
+})
+
+test('an observe lease cannot call mutating capabilities', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease({
+    mode: 'observe',
+    apps: { allow: ['Code'] },
+    web: { origins: ['https://app.example.com'] },
+    displayScope: 'any',
+  })
+
+  const mutations = [
+    'web.prepare',
+    'web.navigate',
+    'web.upload',
+    'web.download',
+    'web.dialog',
+    'workspace.launch',
+    'workspace.place',
+    'workspace.focus',
+    'workspace.browser',
+    'record.start',
+  ]
+  for (const name of mutations) {
+    await assert.rejects(
+      () => svc.call(name, { target: TARGET }, secret),
+      (err) => err instanceof GuiError && err.code === 'MODE_DENIED',
+      name,
+    )
+  }
+  assert.deepEqual(driver.calls, [], 'denial happens before any driver traffic')
+
+  // Bind and read-only observation stay legal names under observe.
+  for (const name of ['web.bind', 'web.state', 'web.snapshot', 'targets.list', 'observe.snapshot']) {
+    assert.equal(isObserveForbiddenCapability(name), false, name)
+  }
+})
+
+test('targets.list hides window titles below full detail', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const structure = await svc.mintLease({
+    mode: 'managed',
+    apps: { allow: ['Code'] },
+    defaultDetail: 'structure',
+  })
+  const hidden = await svc.call('targets.list', {}, structure.secret)
+  assert.equal(hidden[0].title, '[标题已隐藏]')
+
+  const full = await svc.mintLease({
+    mode: 'managed',
+    apps: { allow: ['Code'] },
+    defaultDetail: 'full',
+  })
+  const shown = await svc.call('targets.list', {}, full.secret)
+  assert.equal(shown[0].title, 'editor')
 })
 
 test('call with an unknown secret rejects LEASE_REQUIRED', async (t) => {

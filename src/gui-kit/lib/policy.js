@@ -162,6 +162,60 @@ function inputMapOf(lease) {
 }
 
 /**
+ * 细度等级的收窄格：键是租约授予的等级，值是允许请求的等级。
+ *
+ * 租约是天花板：调用方只能收窄，不能放宽。`structure` 与 `image` 属于两个
+ * 不同的族，跨族（`structure`→`image`、`image`→`structure`）同样算放宽。
+ */
+const DETAIL_CEILING = Object.freeze({
+  full: Object.freeze(['full', 'structure', 'image', 'none']),
+  structure: Object.freeze(['structure', 'none']),
+  image: Object.freeze(['image', 'none']),
+  none: Object.freeze(['none']),
+})
+
+/**
+ * 把一个请求的细度收窄到授予等级之内。请求缺省时返回授予等级。
+ *
+ * @param {'full'|'structure'|'image'|'none'} granted 租约授予的等级（天花板）
+ * @param {'full'|'structure'|'image'|'none'|undefined|null} requested
+ * @returns {'full'|'structure'|'image'|'none'}
+ * @throws {GuiError} `BAD_ARGS` 未知等级；`MODE_DENIED` 请求超出天花板
+ */
+export function narrowDetail(granted, requested) {
+  const ceiling = DETAILS.includes(granted) ? granted : 'structure'
+  if (requested === undefined || requested === null) return ceiling
+  if (typeof requested !== 'string' || !DETAILS.includes(requested)) {
+    throw new GuiError('BAD_ARGS', `unknown detail: ${String(requested)}`)
+  }
+  if (!DETAIL_CEILING[ceiling].includes(requested)) {
+    throw new GuiError(
+      'MODE_DENIED',
+      `detail ${requested} exceeds the lease grant ${ceiling}`,
+    )
+  }
+  return requested
+}
+
+/**
+ * 解析这个应用实际生效的细度：先取租约授予等级，再按请求收窄。
+ * 所有观察面（窗口、网页、浏览器状态、帧流、整屏）共用这一个入口。
+ *
+ * @param {object | null | undefined} lease
+ * @param {string} app
+ * @param {'full'|'structure'|'image'|'none'} [requested]
+ * @returns {'full'|'structure'|'image'|'none'}
+ */
+export function effectiveDetail(lease, app, requested) {
+  return narrowDetail(resolveDetail(lease, app), requested)
+}
+
+/** 这个细度等级是否允许携带像素（截图/帧流）。 */
+export function detailAllowsImage(level) {
+  return level === 'full' || level === 'image'
+}
+
+/**
  * 这个应用能看多少：先查 per-app `detail`，未命中用 `defaultDetail`，
  * 非法值退回 `structure`。
  * @param {object | null | undefined} lease

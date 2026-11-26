@@ -52,6 +52,7 @@ function makeFakeClient(options = {}) {
     breakStructure = false,
     typedValue = true,
     mediaPath = '/tmp/gui-kit-media/window-1.png',
+    launchTarget = LAUNCHED,
   } = options
   const calls = []
   const leases = new Map()
@@ -188,7 +189,7 @@ function makeFakeClient(options = {}) {
         return { ok: true, delivery: 'background' }
       }
 
-      if (name === 'workspace.launch') return { ok: true, target: LAUNCHED }
+      if (name === 'workspace.launch') return { ok: true, target: launchTarget }
       if (name === 'workspace.focus') return { ok: true, focused: true }
       if (name === 'workspace.browser') {
         return { ok: true, ...TAB, target: TAB }
@@ -428,4 +429,21 @@ test('a BACKGROUND_UNAVAILABLE typing result is observed, not failed', async (t)
   assert.equal(readback.status, 'skipped')
   assert.equal(r.results.some((entry) => entry.status === 'failed'
     && ['P3.type', 'P3.type-readback'].includes(entry.id)), false)
+})
+
+test('a launch that returns a pre-existing window is refused before typing', async (t) => {
+  const outDir = tmpOut(t)
+  // Single-instance apps may hand back the user's existing window; the harness
+  // must never type into it.
+  const client = makeFakeClient({ launchTarget: WINDOW })
+
+  const { result: r } = await runLive(client, outDir)
+
+  assert.equal(byId(r.results, 'P3.target').status, 'failed')
+  assert.match(byId(r.results, 'P3.target').actual.message, /pre-existing window/)
+  assert.equal(byId(r.results, 'P3.type').status, 'skipped')
+  assert.equal(byId(r.results, 'P3.type-readback').status, 'skipped')
+  // The P1 observe probe also calls act.type (and is denied), so assert on the
+  // fake's typed buffer instead: no text ever landed in the pre-existing window.
+  assert.equal(client.typed, '', 'nothing was typed')
 })

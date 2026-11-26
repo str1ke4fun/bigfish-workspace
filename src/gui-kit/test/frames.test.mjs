@@ -25,7 +25,13 @@ const WEIXIN_WINDOW = {
 }
 
 const TARGET = { kind: 'window', pid: CODE_WINDOW.pid, windowId: CODE_WINDOW.window_id }
-const MANAGED_LEASE = { id: 'lse_frames', apps: { allow: ['Code.exe'], deny: [] } }
+// Frames are pixels, so the lease must grant an image-capable detail.
+const MANAGED_LEASE = {
+  id: 'lse_frames',
+  mode: 'managed',
+  apps: { allow: ['Code.exe'], deny: [] },
+  defaultDetail: 'image',
+}
 
 /** A buffer carrying a real PNG signature and IHDR dimensions. */
 function pngFixture(width = 640, height = 480) {
@@ -597,5 +603,74 @@ test('capabilities register frames and check the lease before starting', async (
   assert.deepEqual(
     await map.get('frames.stop')({ framesId: 'fr_other' }, MANAGED_LEASE),
     { ok: true, stopped: false },
+  )
+})
+
+test('frames.start refuses structure/none detail and cannot be widened', async () => {
+  const starts = []
+  const stub = {
+    start(options) {
+      starts.push(options)
+      return { framesId: 'fr_stub' }
+    },
+    async next() { return null },
+    stop() { return { ok: true, stopped: true } },
+    stopAllForLease() { return { ok: true, stopped: 0 } },
+    list() { return [] },
+    dispose() {},
+  }
+  const map = createCapabilities({
+    driver: fakeDriver(),
+    media: fakeMedia(),
+    leases: {},
+    claims: {},
+    now: () => 1,
+    frames: stub,
+  })
+
+  for (const defaultDetail of ['structure', 'none']) {
+    await assert.rejects(
+      () => map.get('frames.start')({ target: TARGET }, { ...MANAGED_LEASE, defaultDetail }),
+      (e) => e.code === 'MODE_DENIED',
+      defaultDetail,
+    )
+  }
+  // A caller may narrow the request to a non-image level, but not to widen.
+  await assert.rejects(
+    () => map.get('frames.start')(
+      { target: TARGET, detail: 'structure' },
+      MANAGED_LEASE,
+    ),
+    (e) => e.code === 'MODE_DENIED',
+  )
+  assert.equal(starts.length, 0, 'no stream is created for a denied detail')
+
+  // A structure grant cannot be widened to image by the caller.
+  await assert.rejects(
+    () => map.get('frames.start')(
+      { target: TARGET, detail: 'image' },
+      { ...MANAGED_LEASE, defaultDetail: 'structure' },
+    ),
+    (e) => e.code === 'MODE_DENIED',
+  )
+})
+
+test('frames.stop ignores an object framesId from the wire', async () => {
+  const map = createCapabilities({
+    driver: fakeDriver(),
+    media: fakeMedia(),
+    leases: {},
+    claims: {},
+    now: () => 1,
+  })
+  const { framesId } = await map.get('frames.start')({ target: TARGET }, MANAGED_LEASE)
+  // A wire object naming another lease must never override the caller's lease.
+  assert.deepEqual(
+    await map.get('frames.stop')({ framesId: { framesId, leaseId: 'lse_other' } }, MANAGED_LEASE),
+    { ok: true, stopped: false },
+  )
+  assert.deepEqual(
+    await map.get('frames.stop')({ framesId }, MANAGED_LEASE),
+    { ok: true, stopped: true },
   )
 })

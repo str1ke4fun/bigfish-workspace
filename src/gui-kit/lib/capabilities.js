@@ -20,6 +20,7 @@ import { createFrames } from './frames.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
 import { GuiError } from './errors.js'
+import { detailAllowsImage, effectiveDetail } from './policy.js'
 import {
   bindBrowser,
   browserState,
@@ -74,12 +75,53 @@ const INPUT_NAMES = new Set([
 ])
 
 /**
+ * Capabilities that mutate the desktop, the page or the filesystem even
+ * without typing. An `observe` lease is read-only, so these are denied too
+ * (spec: observe cannot prepare/launch/place/focus/navigate/upload/download/
+ * dialog/record.start). `web.bind` and read-only state stay allowed.
+ */
+const MUTATION_NAMES = new Set([
+  'web.prepare',
+  'web.navigate',
+  'web.upload',
+  'web.download',
+  'web.dialog',
+  'workspace.launch',
+  'workspace.place',
+  'workspace.focus',
+  'workspace.close',
+  'workspace.browser',
+  'record.start',
+])
+
+/**
  * True when a capability drives input and therefore cannot run under an
  * `observe` lease.
  * @param {string} name
  */
 export function isInputCapability(name) {
   return INPUT_NAMES.has(name)
+}
+
+/**
+ * True when a capability mutates the desktop/page/filesystem and therefore
+ * cannot run under an `observe` lease.
+ * @param {string} name
+ */
+export function isMutationCapability(name) {
+  return MUTATION_NAMES.has(name)
+}
+
+/** Observe is read-only: input and mutation names are both denied. */
+export function isObserveForbiddenCapability(name) {
+  return INPUT_NAMES.has(name) || MUTATION_NAMES.has(name)
+}
+
+/** Titles are content: `targets.list` must not leak them below `full`. */
+const HIDDEN_TITLE = '[标题已隐藏]'
+
+function titleForDetail(title, level) {
+  return level === 'full' ? String(title ?? '') : HIDDEN_TITLE
 }
 
 /**
@@ -167,12 +209,19 @@ export function createCapabilities({
   const map = new Map()
   const frameStreams = frames ?? createFrames({ driver, media, now })
 
-  map.set('targets.list', async (args = {}, lease) => listWindowTargets(driver, {
-    allow: lease?.apps?.allow,
-    deny: lease?.apps?.deny,
-    app: args.app,
-    onScreen: args.onScreen,
-  }))
+  map.set('targets.list', async (args = {}, lease) => {
+    const windows = await listWindowTargets(driver, {
+      allow: lease?.apps?.allow,
+      deny: lease?.apps?.deny,
+      app: args.app,
+      onScreen: args.onScreen,
+    })
+    // Titles are page/document content; only a `full` grant may see them.
+    return windows.map((window) => ({
+      ...window,
+      title: titleForDetail(window.title, effectiveDetail(lease, window.app)),
+    }))
+  })
 
   map.set('web.prepare', async (args = {}, lease) => prepareBrowser({
     driver,
@@ -389,7 +438,13 @@ export function createCapabilities({
   // allow/deny are resolved once *before* an interval exists. A denied app is
   // refused without ever starting a timer.
   map.set('frames.start', async (args = {}, lease) => {
-    await findWindowTarget(driver, args.target, lease?.apps)
+    const window = await findWindowTarget(driver, args.target, lease?.apps)
+    // Frames are pixels: the lease must grant an image-capable detail, and a
+    // caller may only narrow that grant. `structure`/`none` never stream.
+    const level = effectiveDetail(lease, window.app, args.detail)
+    if (!detailAllowsImage(level)) {
+      throw new GuiError('MODE_DENIED', `detail ${level} does not allow frame pixels`)
+    }
     return frameStreams.start({
       target: args.target,
       fps: args.fps,
@@ -406,7 +461,13 @@ export function createCapabilities({
     leaseId: lease?.id,
   }))
 
-  map.set('frames.stop', async (args = {}, lease) => frameStreams.stop(args.framesId, lease?.id))
+  // The wire value is coerced to a string: an object like
+  // `{ framesId, leaseId }` must never smuggle its own `leaseId` past the
+  // calling lease's ownership check.
+  map.set('frames.stop', async (args = {}, lease) => {
+    const framesId = typeof args.framesId === 'string' ? args.framesId : ''
+    return frameStreams.stop(framesId, lease?.id)
+  })
 
   map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,

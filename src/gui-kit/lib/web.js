@@ -33,13 +33,14 @@ import { stat } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
 
 import { looksLikeSecret } from './act.js'
+import { rememberCapture } from './captures.js'
 import { GuiError } from './errors.js'
 import { normalizeElements, redactElements } from './observe.js'
 import {
-  DETAILS,
   checkBudget,
+  detailAllowsImage,
+  effectiveDetail,
   isOriginAllowed,
-  resolveDetail,
   resolveInput,
 } from './policy.js'
 import { targetKey } from './targets.js'
@@ -55,6 +56,89 @@ const WINDOWS_DRIVE_RE = /^([A-Za-z]):[\\/](.*)$/
 /** Bounded per-tab ref freshness tracking (`t:<targetId>:<tabId>` -> state). */
 const MAX_TRACKED_TABS = 128
 const lastRefsByTab = new Map()
+
+/**
+ * Server-side tab -> app registry. The caller resends `target.app` on every
+ * web call, so that field is untrusted: per-app detail/input policy must come
+ * from the app that actually owned the tab when it was prepared/bound.
+ *
+ * `targetKey(tab)` -> `{ app, origins, leaseId }`. Unknown tabs fail closed.
+ */
+const MAX_KNOWN_TARGETS = 128
+const knownTargets = new Map()
+
+/**
+ * Record the app that owns a just-bound tab. Internal: called by
+ * `prepareBrowser`/`bindBrowser`, and by tests that drive the module directly.
+ *
+ * @param {object} lease Verified lease that bound the tab.
+ * @param {{ kind: 'tab', targetId: string, tabId: string }} target
+ * @param {string} app Driver-reported browser app (may be empty → default deny).
+ */
+export function rememberWebTarget(lease, target, app) {
+  let key
+  try {
+    key = targetKey(target)
+  } catch {
+    return
+  }
+  const origins = Array.isArray(lease?.web?.origins)
+    ? lease.web.origins.filter((origin) => typeof origin === 'string')
+    : []
+  knownTargets.delete(key)
+  knownTargets.set(key, {
+    app: asString(app).trim(),
+    origins,
+    leaseId: typeof lease?.id === 'string' ? lease.id : '',
+  })
+  while (knownTargets.size > MAX_KNOWN_TARGETS) {
+    knownTargets.delete(knownTargets.keys().next().value)
+  }
+}
+
+/**
+ * Drop every tab registration owned by a lease. Called when the lease ends so
+ * a later lease cannot inherit another lease's app policy.
+ * @param {string} leaseId
+ */
+export function forgetWebTargetsForLease(leaseId) {
+  if (typeof leaseId !== 'string' || !leaseId) return
+  for (const [key, entry] of knownTargets) {
+    if (entry.leaseId === leaseId) knownTargets.delete(key)
+  }
+}
+
+/** Test/diagnostics helper: clear the whole tab registry. */
+export function clearWebTargets() {
+  knownTargets.clear()
+}
+
+/**
+ * The registered app for this tab, or null when the tab is unknown or belongs
+ * to another lease. Never consults `target.app`.
+ */
+function knownWebTarget(lease, target) {
+  let key
+  try {
+    key = targetKey(target)
+  } catch {
+    return null
+  }
+  const entry = knownTargets.get(key)
+  if (!entry) return null
+  const owner = typeof lease?.id === 'string' ? lease.id : ''
+  if (!owner || entry.leaseId !== owner) return null
+  return entry
+}
+
+/** Fail closed for an unbound/foreign tab before any policy or driver work. */
+function requireKnownWebTarget(lease, target) {
+  const entry = knownWebTarget(lease, target)
+  if (!entry) {
+    throw new GuiError('WEB_NOT_READY', 'tab is not bound by this lease')
+  }
+  return entry
+}
 
 function bad(message) {
   throw new GuiError('BAD_ARGS', message)
@@ -527,6 +611,7 @@ export async function prepareBrowser({
   assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
   const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
+  rememberWebTarget(lease, target, app)
   return targetResult(target)
 }
 
@@ -579,6 +664,7 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
     statePayload,
   )
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
+  rememberWebTarget(lease, target, app)
   return targetResult(target)
 }
 
@@ -691,6 +777,12 @@ export async function browserState({
   }
   requireTabTarget(target)
   assertWebGrant(lease)
+  // Policy comes from the server-side binding, never from caller `target.app`.
+  const known = requireKnownWebTarget(lease, target)
+  const level = effectiveDetail(lease, known.app)
+  if (screenshot === true && !detailAllowsImage(level)) {
+    throw new GuiError('MODE_DENIED', `detail ${level} does not allow a screenshot`)
+  }
   if (screenshot === true && (!media || typeof media.saveImage !== 'function')) {
     bad('browserState with a screenshot requires media.saveImage')
   }
@@ -704,7 +796,9 @@ export async function browserState({
   const url = urlOf(state)
   assertOrigin(lease, url)
 
-  const out = { url: safeUrl(url), title: safeTitle(state.title) }
+  // `web.state` obeys detail: title/URL are content, so `structure`/`none`
+  // redact them; `none` returns metadata only.
+  const out = { url: urlForDetail(url, level), title: titleForDetail(state.title, level) }
   if (screenshot !== true) return out
 
   const shotResult = await callBrowser(driver, 'get_browser_state', {
@@ -786,11 +880,13 @@ function assertNotObserve(lease) {
  * by default. This must run before any budget or driver traffic.
  */
 function assertWebInput(lease, target) {
-  const app = typeof target?.app === 'string' ? target.app : ''
-  if (resolveDetail(lease, app) === 'none') {
+  // The tab's registered app — not the caller-supplied `target.app` — is the
+  // policy subject. An unbound/foreign tab fails closed before any traffic.
+  const known = requireKnownWebTarget(lease, target)
+  if (effectiveDetail(lease, known.app) === 'none') {
     throw new GuiError('DETAIL_NONE', 'lease detail is none for this web app')
   }
-  if (resolveInput(lease, app) !== 'allow') {
+  if (resolveInput(lease, known.app) !== 'allow') {
     throw new GuiError('INPUT_DENIED', 'lease does not allow input for this web app')
   }
 }
@@ -889,14 +985,6 @@ function requireWebRef(ref, action) {
     bad(`${action} requires a ref`)
   }
   return ref.trim()
-}
-
-function resolveWebDetail(lease, detail, app = '') {
-  if (detail === undefined || detail === null) return resolveDetail(lease, app)
-  if (typeof detail !== 'string' || !DETAILS.includes(detail)) {
-    bad(`unknown detail: ${String(detail)}`)
-  }
-  return detail
 }
 
 function titleForDetail(title, level) {
@@ -1070,8 +1158,11 @@ export async function webSnapshot({
   if (screenshot !== undefined && typeof screenshot !== 'boolean') {
     bad('screenshot must be a boolean')
   }
-  const level = resolveWebDetail(lease, detail, target.app)
-  if (screenshot === true && (level === 'structure' || level === 'none')) {
+  // Policy app comes from the server-side binding; the lease is the detail
+  // ceiling, so a caller may narrow `detail` but never widen it.
+  const known = requireKnownWebTarget(lease, target)
+  const level = effectiveDetail(lease, known.app, detail)
+  if (screenshot === true && !detailAllowsImage(level)) {
     bad(`detail ${level} cannot request a screenshot`)
   }
 
@@ -1097,11 +1188,14 @@ export async function webSnapshot({
     throw new GuiError('BAD_ARGS', 'webSnapshot with a screenshot requires media.saveImage')
   }
 
+  const includeQuery = query !== undefined && query !== null && asString(query).trim() !== ''
+  if (includeQuery && typeof query !== 'string') bad('query must be a string')
+  // A driver-side `query` is a substring oracle below `full`: row presence and
+  // count would reveal body text that `structure` redacts. Forward only at
+  // `full`; otherwise filter the redacted rows here (same rule as `find`).
+  const forwardQuery = includeQuery && level === 'full'
   const args = {}
-  if (query !== undefined && query !== null && asString(query).trim() !== '') {
-    if (typeof query !== 'string') bad('query must be a string')
-    args.query = query.trim()
-  }
+  if (forwardQuery) args.query = query.trim()
 
   const { state, url } = await readTabState({
     driver,
@@ -1112,6 +1206,13 @@ export async function webSnapshot({
 
   if (wantedTree) {
     snap.elements = redactElements(normalizeElements(state.elements, 'cdp'), level)
+    if (includeQuery && !forwardQuery) {
+      const needle = query.trim().toLowerCase()
+      snap.elements = snap.elements.filter((element) => (
+        asString(element?.name).toLowerCase().includes(needle)
+        || asString(element?.role).toLowerCase().includes(needle)
+      ))
+    }
   }
   snap.url = urlForDetail(url, level)
   snap.title = titleForDetail(state.title, level)
@@ -1137,6 +1238,15 @@ export async function webSnapshot({
     throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
   }
   snap.image = { path: saved.path, ...imageDimensions(shot.state, buffer) }
+  if (snap.captureId) {
+    rememberCapture({
+      captureId: snap.captureId,
+      leaseId: lease?.id,
+      target,
+      width: snap.image.width,
+      height: snap.image.height,
+    })
+  }
   if (wantedTree) rememberRefs(lease, target, snap.snapshotId)
   return snap
 }
@@ -1164,6 +1274,7 @@ export async function webNavigate({ driver, lease, target, url } = {}) {
   }
   requireTabTarget(target)
   assertWebGrant(lease)
+  const known = requireKnownWebTarget(lease, target)
   const destination = requireNavigationUrl(url)
   assertOrigin(lease, destination)
 
@@ -1181,7 +1292,7 @@ export async function webNavigate({ driver, lease, target, url } = {}) {
   invalidateRefs(lease, target)
 
   const { state, url: finalUrl } = await readTabState({ driver, lease, target })
-  const level = resolveWebDetail(lease, undefined, target.app)
+  const level = effectiveDetail(lease, known.app)
   return {
     target: targetCopy(target),
     url: urlForDetail(finalUrl, level),

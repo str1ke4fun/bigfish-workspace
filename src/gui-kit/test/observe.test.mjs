@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
+import { assertCapture, clearCaptures } from '../lib/captures.js'
 import {
   displaySnapshot,
   normalizeElements,
@@ -78,6 +79,12 @@ const MANAGED_LEASE = {
   budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 5000 },
   displayScope: 'any',
 }
+
+/** Same lease with an image-capable detail ceiling (needed to request full/image). */
+const FULL_LEASE = { ...MANAGED_LEASE, defaultDetail: 'full' }
+
+/** Display capture also needs an image-capable detail grant. */
+const DISPLAY_LEASE = { ...MANAGED_LEASE, defaultDetail: 'image' }
 
 function target(window = CODE_WINDOW) {
   return { kind: 'window', pid: window.pid, windowId: window.window_id }
@@ -243,7 +250,7 @@ test('full keeps names/values and captures a screenshot by default', async (t) =
 
   const snap = await snapshot({
     driver,
-    lease: MANAGED_LEASE,
+    lease: FULL_LEASE,
     target: target(),
     detail: 'full',
     media,
@@ -269,7 +276,7 @@ test('full screenshot:false is an explicit opt-out', async (t) => {
   const driver = fakeDriver({ image: pngFixture(1280, 800) })
   const snap = await snapshot({
     driver,
-    lease: MANAGED_LEASE,
+    lease: FULL_LEASE,
     target: target(),
     detail: 'full',
     screenshot: false,
@@ -354,7 +361,7 @@ test('image detail captures no tree and saves the screenshot through media', asy
 
   const snap = await snapshot({
     driver,
-    lease: MANAGED_LEASE,
+    lease: FULL_LEASE,
     target: target(),
     detail: 'image',
     media,
@@ -372,23 +379,39 @@ test('image detail captures no tree and saves the screenshot through media', asy
   assert.equal(stateCall.args.include_screenshot, true)
 })
 
-test('snapshot forwards maxElements, query and since; rejects an unknown detail', async (t) => {
+test('snapshot forwards maxElements/query/since at full and filters query below full', async (t) => {
   const root = await tempRoot(t)
-  const driver = fakeDriver()
+
+  // `full` may forward the driver-side query (it sees verbatim names anyway).
+  const fullDriver = fakeDriver()
   await snapshot({
-    driver,
-    lease: MANAGED_LEASE,
+    driver: fullDriver,
+    lease: FULL_LEASE,
     target: target(),
-    detail: 'structure',
+    detail: 'full',
     maxElements: 50,
     query: 'save',
     since: 's0',
     media: fakeMedia(root),
   })
-  const call = driver.calls.find((entry) => entry.tool === 'get_window_state')
-  assert.equal(call.args.max_elements, 50)
-  assert.equal(call.args.query, 'save')
-  assert.equal(call.args.since, 's0')
+  const fullCall = fullDriver.calls.find((entry) => entry.tool === 'get_window_state')
+  assert.equal(fullCall.args.max_elements, 50)
+  assert.equal(fullCall.args.query, 'save')
+  assert.equal(fullCall.args.since, 's0')
+
+  // Below `full` a driver query would be a substring oracle over redacted body
+  // text: never forward it; filter the redacted rows client-side instead.
+  const structureDriver = fakeDriver()
+  const structure = await snapshot({
+    driver: structureDriver,
+    lease: MANAGED_LEASE,
+    target: target(),
+    detail: 'structure',
+    query: '保存',
+  })
+  const structureCall = structureDriver.calls.find((entry) => entry.tool === 'get_window_state')
+  assert.equal('query' in structureCall.args, false)
+  assert.deepEqual(structure.elements.map((element) => element.name), ['保存'])
 
   await assert.rejects(
     () => snapshot({
@@ -399,6 +422,84 @@ test('snapshot forwards maxElements, query and since; rejects an unknown detail'
       media: fakeMedia(root),
     }),
     (err) => err.code === 'BAD_ARGS',
+  )
+})
+
+test('detail only narrows: a caller cannot widen the lease grant', async (t) => {
+  const root = await tempRoot(t)
+  const media = fakeMedia(root)
+
+  const cases = [
+    [MANAGED_LEASE, 'full'],
+    [MANAGED_LEASE, 'image'],
+    [{ ...MANAGED_LEASE, defaultDetail: 'image' }, 'structure'],
+    [{ ...MANAGED_LEASE, defaultDetail: 'image' }, 'full'],
+    [{ ...MANAGED_LEASE, defaultDetail: 'none' }, 'structure'],
+    [{ ...MANAGED_LEASE, defaultDetail: 'none' }, 'image'],
+  ]
+  for (const [lease, detail] of cases) {
+    const driver = fakeDriver()
+    await assert.rejects(
+      () => snapshot({ driver, lease, target: target(), detail, media }),
+      (err) => err.code === 'MODE_DENIED',
+      `${lease.defaultDetail} → ${detail}`,
+    )
+    assert.equal(
+      driver.calls.filter((call) => call.tool === 'get_window_state').length,
+      0,
+      'widening is refused before any capture',
+    )
+  }
+
+  // Narrowing within the grant is allowed.
+  const narrowed = await snapshot({
+    driver: fakeDriver(),
+    lease: FULL_LEASE,
+    target: target(),
+    detail: 'structure',
+  })
+  assert.equal(narrowed.elements[0].name, '[text:4]')
+})
+
+test('a snapshot with an image registers its capture for coordinate actions', async (t) => {
+  clearCaptures()
+  const root = await tempRoot(t)
+  const driver = fakeDriver({
+    image: pngFixture(100, 50),
+    state: { capture_id: 'cap-observed' },
+  })
+  const lease = FULL_LEASE
+  const snap = await snapshot({
+    driver,
+    lease,
+    target: target(),
+    detail: 'full',
+    media: fakeMedia(root),
+  })
+  assert.equal(snap.captureId, 'cap-observed')
+  assert.doesNotThrow(() => assertCapture({
+    lease,
+    target: target(),
+    captureId: snap.captureId,
+    points: [{ x: 99, y: 49 }],
+  }))
+  assert.throws(
+    () => assertCapture({
+      lease: { ...lease, id: 'lse_other' },
+      target: target(),
+      captureId: snap.captureId,
+      points: [{ x: 1, y: 1 }],
+    }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  assert.throws(
+    () => assertCapture({
+      lease,
+      target: target(),
+      captureId: snap.captureId,
+      points: [{ x: 100, y: 0 }],
+    }),
+    (err) => err.code === 'CAPTURE_INVALID',
   )
 })
 
@@ -458,7 +559,7 @@ test('driver errors map by content, and display never claims TARGET_GONE', async
           structuredContent: { error_code: 'window_not_found' },
         },
       }),
-      lease: MANAGED_LEASE,
+      lease: DISPLAY_LEASE,
       media: fakeMedia(root),
     }),
     (err) => err.code === 'CAPTURE_INVALID',
@@ -513,7 +614,7 @@ test('displaySnapshot captures inline and reports the saved PNG pixels', async (
 
   const out = await displaySnapshot({
     driver,
-    lease: MANAGED_LEASE,
+    lease: DISPLAY_LEASE,
     media,
     maxDimension: 1280,
   })
@@ -545,10 +646,24 @@ test('displaySnapshot is denied unless displayScope permits the display', async 
   const media = fakeMedia(root)
   const out = await displaySnapshot({
     driver: fakeDriver(),
-    lease: { ...MANAGED_LEASE, displayScope: 'primary' },
+    lease: { ...DISPLAY_LEASE, displayScope: 'primary' },
     media,
   })
   assert.equal(out.display, 'primary')
+})
+
+test('display capture also requires an image-capable detail grant', async (t) => {
+  const root = await tempRoot(t)
+  const driver = fakeDriver()
+  await assert.rejects(
+    () => displaySnapshot({
+      driver,
+      lease: { ...MANAGED_LEASE, displayScope: 'primary' },
+      media: fakeMedia(root),
+    }),
+    (err) => err.code === 'MODE_DENIED',
+  )
+  assert.equal(driver.calls.filter((call) => call.tool === 'get_desktop_state').length, 0)
 })
 
 test('normalizeElements maps driver fields and preserves optional state', () => {

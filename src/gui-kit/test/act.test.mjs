@@ -10,6 +10,7 @@ import {
   setValue,
   typeText,
 } from '../lib/act.js'
+import { rememberCapture } from '../lib/captures.js'
 import { GuiError } from '../lib/errors.js'
 
 // `list_windows` shape from the real driver (see targets.test.mjs).
@@ -43,6 +44,20 @@ function fakeDriver({ windows = [CODE_WINDOW], supports, actionResult, actionThr
   }
   if (supports) driver.supports = supports
   return driver
+}
+
+/**
+ * Coordinate actions need a capture the lease actually owns. These tests use a
+ * fixed target/lease pair; seed the captures they reference at 100×100.
+ */
+for (const captureId of ['cap-1', 'cap-2', 'cap-9']) {
+  rememberCapture({
+    captureId,
+    leaseId: 'lse_act_test',
+    target: TARGET,
+    width: 100,
+    height: 100,
+  })
 }
 
 /** Fresh lease per call so budget state cannot leak between tests. */
@@ -190,6 +205,80 @@ test('x/y clicks require captureId and cannot be mixed with ref', async () => {
     capture_id: 'cap-2',
     delivery_mode: 'background',
   })
+})
+
+test('coordinate actions require a known capture owned by the same lease and target', async () => {
+  const driver = fakeDriver()
+  const owner = lease()
+  rememberCapture({
+    captureId: 'cap-owned',
+    leaseId: owner.id,
+    target: TARGET,
+    width: 50,
+    height: 40,
+  })
+
+  // Unknown capture id.
+  await assert.rejects(
+    () => click({ driver, lease: owner, target: TARGET, x: 1, y: 1, captureId: 'cap-missing' }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  // Known capture, but owned by another lease.
+  await assert.rejects(
+    () => click({
+      driver,
+      lease: lease({ id: 'lse_act_foreign' }),
+      target: TARGET,
+      x: 1,
+      y: 1,
+      captureId: 'cap-owned',
+    }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  // Known capture, but recorded for another window target.
+  const otherTarget = { kind: 'window', pid: 2, windowId: 99 }
+  const multiDriver = fakeDriver({
+    windows: [CODE_WINDOW, { ...CODE_WINDOW, window_id: 99 }],
+  })
+  await assert.rejects(
+    () => click({
+      driver: multiDriver,
+      lease: owner,
+      target: otherTarget,
+      x: 1,
+      y: 1,
+      captureId: 'cap-owned',
+    }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  // Known/owned, but outside the image bounds.
+  for (const point of [{ x: 50, y: 10 }, { x: 10, y: 40 }, { x: -1, y: 0 }]) {
+    await assert.rejects(
+      () => click({ driver, lease: owner, target: TARGET, ...point, captureId: 'cap-owned' }),
+      (err) => err.code === 'CAPTURE_INVALID',
+    )
+  }
+  assert.equal(actionCalls(driver).length, 0, 'invalid captures never reach the driver')
+
+  const ok = await click({ driver, lease: owner, target: TARGET, x: 49, y: 39, captureId: 'cap-owned' })
+  assert.equal(ok.ok, true)
+
+  // Drag has no ref form: a capture is mandatory, and both points are bounded.
+  await assert.rejects(
+    () => drag({ driver, lease: owner, target: TARGET, from: { x: 1, y: 1 }, to: { x: 2, y: 2 } }),
+    (err) => err.code === 'CAPTURE_REQUIRED',
+  )
+  await assert.rejects(
+    () => drag({
+      driver,
+      lease: owner,
+      target: TARGET,
+      from: { x: 1, y: 1 },
+      to: { x: 2, y: 40 },
+      captureId: 'cap-owned',
+    }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
 })
 
 /* ----------------------------------------------------------- input/detail */

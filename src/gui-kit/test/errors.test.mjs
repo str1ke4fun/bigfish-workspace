@@ -25,6 +25,7 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     DETAIL_NONE: 403,
     CONTROL_DENIED: 403,
     TARGET_BUSY: 409,
+    SNAPSHOT_TRUNCATED: 409,
     TARGET_GONE: 404,
     CAPTURE_REQUIRED: 400,
     CAPTURE_INVALID: 400,

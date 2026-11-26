@@ -22,7 +22,8 @@
  */
 
 import { createAudit } from './audit.js'
-import { createCapabilities, isInputCapability } from './capabilities.js'
+import { forgetCapturesForLease } from './captures.js'
+import { createCapabilities, isObserveForbiddenCapability } from './capabilities.js'
 import { createClaims } from './claims.js'
 import { createPaths, loadConfig, resolveDriverExe } from './config.js'
 import { createDriver } from './driver.js'
@@ -31,6 +32,7 @@ import { createFrames } from './frames.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
+import { forgetWebTargetsForLease } from './web.js'
 import { releaseOwned, takeRecordingOwner } from './workspace.js'
 
 const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
@@ -237,6 +239,17 @@ export function createService({
       stopRecordingForLease(lease.id)
     } catch {
       // Recording cleanup is best effort; it must never break revocation.
+    }
+    // Tab bindings and capture ownership must not outlive the authorization.
+    try {
+      forgetWebTargetsForLease(lease.id)
+    } catch {
+      // Registry cleanup is best effort.
+    }
+    try {
+      forgetCapturesForLease(lease.id)
+    } catch {
+      // Capture cleanup is best effort.
     }
     stopFramesForLease(lease.id)
     maybeStopDriver()
@@ -531,8 +544,11 @@ export function createService({
       }
       throw new GuiError('UNKNOWN_CAPABILITY', `unknown capability: ${name}`)
     }
-    if (lease.mode === 'observe' && isInputCapability(name)) {
-      throw new GuiError('MODE_DENIED', 'observe leases cannot call input capabilities')
+    if (lease.mode === 'observe' && isObserveForbiddenCapability(name)) {
+      throw new GuiError(
+        'MODE_DENIED',
+        'observe leases are read-only: no input or mutating capabilities',
+      )
     }
 
     const activeDriver = driver
@@ -687,9 +703,14 @@ export function createService({
       }
     }
     // The lease store does not run revocation hooks on dispose; release each
-    // lease's workspace ownership here so the module map does not leak.
+    // lease's workspace ownership and registry entries here so module maps do
+    // not leak.
     try {
-      for (const lease of leases.list()) releaseOwned(lease.id)
+      for (const lease of leases.list()) {
+        releaseOwned(lease.id)
+        forgetWebTargetsForLease(lease.id)
+        forgetCapturesForLease(lease.id)
+      }
     } catch {
       // Shutdown cleanup is best effort.
     }

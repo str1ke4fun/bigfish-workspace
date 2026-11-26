@@ -99,6 +99,16 @@ function sameApp(left, right) {
   return normalize(left) === normalize(right)
 }
 
+/** Stable `pid:windowId` identity; empty when either part is missing. */
+function windowIdentityOf(target) {
+  const pid = target?.pid
+  const windowId = target?.windowId ?? target?.window_id
+  if (pid === undefined || pid === null || pid === '' || windowId === undefined || windowId === null || windowId === '') {
+    return ''
+  }
+  return `${pid}:${windowId}`
+}
+
 function normalizeTarget(input) {
   if (input === undefined || input === null || input === '') {
     return { app: DEFAULT_APP, pid: '', windowId: '' }
@@ -513,8 +523,24 @@ export async function runAcceptance({
     if (managedLease) {
       await check('P3.target', 'P3', '显式目标存在，或新开 Notepad 缓冲区', async () => {
         if (!targetGiven) {
+          // Single-instance apps (modern Notepad tabs, Code, Explorer) may
+          // return an existing user window from launch. Capture the windows
+          // that exist *before* launch and refuse to type into any of them.
+          const before = await client.call('targets.list', {})
+          const existing = new Set(
+            (Array.isArray(before) ? before : [])
+              .map((row) => windowIdentityOf(row))
+              .filter(Boolean),
+          )
+          if (p2Target) existing.add(windowIdentityOf(p2Target))
           const launched = await client.call('workspace.launch', { app: DEFAULT_APP, minimize: true })
           expect(launched?.target?.pid, 'launch returned no window target')
+          const launchedKey = windowIdentityOf(launched.target)
+          expect(launchedKey, 'launch returned no window identity')
+          expect(
+            !existing.has(launchedKey),
+            'launch returned a pre-existing window; refusing to type into it',
+          )
           actionTarget = launched.target
           await sleep(300)
           return {
@@ -522,6 +548,7 @@ export async function runAcceptance({
             pid: actionTarget.pid,
             windowId: actionTarget.windowId,
             launched: true,
+            fresh: true,
             note: '新开的最小化 Notepad 缓冲区',
           }
         }

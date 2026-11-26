@@ -2,7 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { createCapabilities, isInputCapability } from '../lib/capabilities.js'
-import { bindBrowser, browserState, prepareBrowser } from '../lib/web.js'
+import {
+  bindBrowser,
+  browserState,
+  prepareBrowser,
+  rememberWebTarget,
+} from '../lib/web.js'
 import { targetKey } from '../lib/targets.js'
 
 const ALLOWED = 'https://app.example.com/dashboard?tab=1'
@@ -31,20 +36,27 @@ const BROWSER_STATE = {
   },
 }
 
-/** Fresh lease per call so budget/claim state cannot leak between tests. */
+/**
+ * Fresh lease per call so budget/claim state cannot leak between tests. Direct
+ * `browserState` calls need the tab bound by this lease, just as the service
+ * would have bound it before returning the target to a caller.
+ */
 function webLease(overrides = {}) {
-  return {
+  const lease = {
     id: 'lse_web_test',
     mode: 'managed',
     apps: { allow: ['chrome'], deny: [] },
     web: { origins: ['https://app.example.com'] },
     detail: {},
-    defaultDetail: 'structure',
+    // `web.state` screenshot/title tests need an image-capable grant.
+    defaultDetail: 'full',
     input: {},
     defaultInput: 'allow',
     budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 5000 },
     ...overrides,
   }
+  rememberWebTarget(lease, TAB, 'chrome')
+  return lease
 }
 
 function clone(value) {
@@ -626,6 +638,52 @@ test('web state requires a complete tab target', async () => {
 })
 
 /* -------------------------------------------------------------- capabilities */
+
+test('web.state obeys detail: structure/none hide content and deny pixels', async () => {
+  const driver = fakeDriver()
+  const structure = await browserState({
+    driver,
+    lease: webLease({ defaultDetail: 'structure' }),
+    target: TAB,
+  })
+  assert.equal(structure.url, 'https://app.example.com')
+  assert.equal(structure.title, '[标题已隐藏]')
+
+  const none = await browserState({
+    driver,
+    lease: webLease({ defaultDetail: 'none' }),
+    target: TAB,
+  })
+  assert.equal(none.url, '')
+  assert.equal(none.title, '[标题已隐藏]')
+  assert.equal(callsOf(driver, 'get_browser_state').length, 2, 'none reads metadata only once per call')
+
+  await assert.rejects(
+    () => browserState({
+      driver,
+      lease: webLease({ defaultDetail: 'structure' }),
+      target: TAB,
+      screenshot: true,
+      media: { saveImage: async () => ({ path: 'x' }) },
+    }),
+    (err) => err.code === 'MODE_DENIED',
+  )
+})
+
+test('web.state policy uses the bound tab app, not a spoofed target.app', async () => {
+  const driver = fakeDriver()
+  const lease = webLease({
+    defaultDetail: 'structure',
+    detail: { chrome: 'full', evil: 'structure' },
+  })
+  rememberWebTarget(lease, TAB, 'evil')
+  const spoofed = { ...TAB, app: 'chrome' }
+  const out = await browserState({ driver, lease, target: spoofed })
+  // If caller `app` were trusted, chrome→full would expose the title. The
+  // bound app (evil→structure) wins, so the title stays hidden.
+  assert.equal(out.title, '[标题已隐藏]')
+  assert.equal(out.url, 'https://app.example.com')
+})
 
 test('capability registry exposes web.prepare/bind/state as non-input', async () => {
   const driver = fakeDriver()

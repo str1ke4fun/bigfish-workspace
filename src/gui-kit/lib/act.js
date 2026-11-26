@@ -24,6 +24,7 @@
  * 注意 claim 只是归属/记账，不替代本层的租约、delivery、input、预算闸门。
  */
 
+import { assertCapture } from './captures.js'
 import { CODES, GuiError } from './errors.js'
 import { checkBudget, resolveDetail, resolveInput } from './policy.js'
 import { findWindowTarget, targetKey } from './targets.js'
@@ -147,15 +148,6 @@ function requiredRef(ref, field = 'ref') {
 function requiredCapture(captureId) {
   if (typeof captureId !== 'string' || !captureId.trim()) {
     throw new GuiError('CAPTURE_REQUIRED', 'coordinate actions require a captureId')
-  }
-  return captureId.trim()
-}
-
-/** 可选的 captureId：不传为 ''，传了就必须非空。 */
-function optionalCapture(captureId) {
-  if (captureId === undefined || captureId === null) return ''
-  if (typeof captureId !== 'string' || !captureId.trim()) {
-    bad('captureId must be a non-empty string')
   }
   return captureId.trim()
 }
@@ -437,6 +429,11 @@ function baseArgs(window, delivery) {
   return { pid: window.pid, window_id: window.windowId, delivery_mode: delivery }
 }
 
+/** The window identity a capture was recorded under. */
+function windowTargetOf(window) {
+  return { kind: 'window', pid: window.pid, windowId: window.windowId }
+}
+
 /**
  * 点击：`ref` 或 (`x` AND `y`) 二选一；坐标必须带 `captureId`。
  *
@@ -494,6 +491,13 @@ export async function click({
     if (refText) {
       args.element_token = refText
     } else {
+      // Coordinates are pixels of a known capture owned by this lease/target.
+      assertCapture({
+        lease,
+        target: windowTargetOf(window),
+        captureId: captureText,
+        points: [{ x, y }],
+      })
       args.x = x
       args.y = y
       args.capture_id = captureText
@@ -648,7 +652,8 @@ export async function scroll({
 }
 
 /**
- * 拖拽。`from`/`to` 是 `{ x, y }`；`captureId` 可选，带上时坐标是截图图像像素。
+ * 拖拽。`from`/`to` 是 `{ x, y }`；坐标是 `captureId` 那张截图的图像像素，
+ * 因此 `captureId` 必填，且必须属于本租约、本目标并落在图像范围内。
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
@@ -656,7 +661,7 @@ export async function scroll({
  * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
  * @param {{ x: number, y: number }} options.from
  * @param {{ x: number, y: number }} options.to
- * @param {string} [options.captureId]
+ * @param {string} options.captureId Known capture owned by this lease/target.
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
  * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
@@ -679,10 +684,17 @@ export async function drag({
 
   const start = pointOf(from, 'from')
   const end = pointOf(to, 'to')
-  const captureText = optionalCapture(captureId)
+  // Drag coordinates are image pixels too: the same known-capture rule applies.
+  const captureText = requiredCapture(captureId)
 
   return runAction({ claims, lease, target }, async () => {
     const window = await gate({ driver, lease, target, at, kind: { kind: 'act.drag' } })
+    assertCapture({
+      lease,
+      target: windowTargetOf(window),
+      captureId: captureText,
+      points: [start, end],
+    })
     const args = {
       ...baseArgs(window, mode),
       scope: 'window',
@@ -690,8 +702,8 @@ export async function drag({
       from_y: start.y,
       to_x: end.x,
       to_y: end.y,
+      capture_id: captureText,
     }
-    if (captureText) args.capture_id = captureText
 
     const result = await dispatch({ driver, tool: 'drag', args })
     return actionResponse(mode, result)
