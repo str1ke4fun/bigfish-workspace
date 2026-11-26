@@ -54,20 +54,21 @@ const BUSY_PROBE = 'gui-kit-acceptance busy-probe'
 const PHASE_CHECKS = Object.freeze([
   ['P0.health', 'P0', '/health 返回 ok'],
   ['P0.control', 'P0', '控制 token 可读 /control/state'],
-  ['P0.driver', 'P0', '驱动 exe/version 可读'],
+  ['P0.driver', 'P0', '驱动 exe/version 可读（未启动时观察）'],
   ['P0.driver-live', 'P0', '首个租约后驱动 connected'],
   ['P1.observe-lease', 'P1', '签发自建 observe 租约'],
   ['P1.targets', 'P1', 'targets.list 返回白名单窗口'],
   ['P1.observe-input-denied', 'P1', 'observe 输入 → MODE_DENIED'],
-  ['P2.target', 'P2', '选中一个白名单窗口'],
+  ['P2.target', 'P2', '选中一个白名单窗口（记录标题作为证据）'],
   ['P2.snapshot-full', 'P2', 'full 快照含 snapshotId/captureId/图片'],
   ['P2.snapshot-structure', 'P2', 'structure 快照无图片'],
   ['P3.managed-lease', 'P3', '签发自建 managed 租约'],
-  ['P3.target', 'P3', 'Notepad 窗口存在或可启动'],
+  ['P3.target', 'P3', '显式目标存在，或新开 Notepad 缓冲区'],
   ['P3.type', 'P3', '后台 type 时间戳标记'],
   ['P3.type-readback', 'P3', '快照读回标记'],
   ['P3.click-background', 'P3', '后台点击元素 token'],
-  ['P3.lease-required', 'P3', '无租约 → LEASE_REQUIRED'],
+  ['P3.lease-required', 'P3', '伪造 Bearer 到达 /call → LEASE_REQUIRED'],
+  ['P3.local-lease-guard', 'P3', '撤销后客户端本地拒发（观察项）'],
   ['P3.detail-none', 'P3', 'detail none 输入 → DETAIL_NONE'],
   ['P3.input-denied', 'P3', '未授权输入 → INPUT_DENIED'],
   ['P3.capture-required', 'P3', '坐标点击无 captureId → CAPTURE_REQUIRED'],
@@ -213,10 +214,13 @@ function startFixture() {
  *   allowForeground?: boolean,
  *   web?: boolean,
  *   target?: string | { app?: string, pid?: number|string, windowId?: number|string },
+ *   url?: string,
+ *   fetchImpl?: typeof fetch,
  *   now?: () => number,
  *   sleep?: (ms: number) => Promise<void>,
  * }} options
  *   `live:false` writes a skipped-only report and never touches `client`.
+ *   `url` enables the raw `/call` lease-required probe (the CLI passes it).
  * @returns {Promise<{ reportPath: string, results: object[], report: object }>}
  */
 export async function runAcceptance({
@@ -226,6 +230,8 @@ export async function runAcceptance({
   allowForeground = false,
   web = false,
   target = null,
+  url = '',
+  fetchImpl = globalThis.fetch,
   now = Date.now,
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
 } = {}) {
@@ -241,12 +247,16 @@ export async function runAcceptance({
     : join(homedir(), '.gui-kit', 'acceptance', stamp)
   await fs.mkdir(out, { recursive: true })
 
-  const wanted = normalizeTarget(target)
+  const explicitTarget = target
+  const targetGiven = explicitTarget !== null && explicitTarget !== undefined
+    && !(typeof explicitTarget === 'string' && !explicitTarget.trim())
+  const wanted = normalizeTarget(explicitTarget)
+  const baseUrl = typeof url === 'string' ? url.replace(/\/+$/, '') : ''
   const args = {
     live: Boolean(live),
     allowForeground: Boolean(allowForeground),
     web: Boolean(web),
-    target: describeTarget(target),
+    target: describeTarget(explicitTarget),
     outDir: out,
   }
   const results = []
@@ -254,11 +264,11 @@ export async function runAcceptance({
 
   async function check(id, phase, expected, fn, options = {}) {
     const { optional = false, observedOn = null, observedIf = null, keepEvidence = true } = options
-    const startedAt = Date.now()
+    const startedAt = now()
     try {
       const actual = await fn()
       const observed = optional || (typeof observedIf === 'function' && observedIf(actual))
-      results.push({ id, phase, expected, actual, status: observed ? 'observed' : 'passed', ms: Date.now() - startedAt })
+      results.push({ id, phase, expected, actual, status: observed ? 'observed' : 'passed', ms: now() - startedAt })
       console.log(`  ${observed ? 'OBS ' : 'PASS'} ${id}`)
       return actual
     } catch (error) {
@@ -270,7 +280,7 @@ export async function runAcceptance({
       const entry = {
         id, phase, expected, actual,
         status: observed ? 'observed' : 'failed',
-        ms: Date.now() - startedAt,
+        ms: now() - startedAt,
       }
       if (keepEvidence && lastScreenshot) entry.evidence = lastScreenshot
       results.push(entry)
@@ -279,8 +289,11 @@ export async function runAcceptance({
     }
   }
 
-  function skip(id, phase, reason) {
-    results.push({ id, phase, expected: reason, actual: 'skipped', status: 'skipped', ms: 0 })
+  function skip(id, phase, reason, expected = reason) {
+    results.push({
+      id, phase, expected,
+      actual: 'skipped', status: 'skipped', ms: 0, reason,
+    })
     console.log(`  SKIP ${id} — ${reason}`)
   }
 
@@ -351,17 +364,19 @@ export async function runAcceptance({
       }
     })
 
-    await check('P0.driver', 'P0', '驱动 exe/version 可读', async () => {
+    await check('P0.driver', 'P0', '驱动 exe/version 可读（未启动时观察）', async () => {
       const state = await client.state()
       const driver = state?.driver
       if (!driver) return { started: false, version: null, note: 'driver 在首个租约后启动' }
+      expect(typeof driver.exe === 'string' && driver.exe, 'driver reported no exe')
+      expect(typeof driver.version === 'string' && driver.version, 'driver reported no version')
       return {
         started: true,
-        exe: driver.exe ?? '',
-        version: driver.version ?? null,
+        exe: driver.exe,
+        version: driver.version,
         connected: Boolean(driver.connected),
       }
-    })
+    }, { observedIf: (actual) => actual?.started === false })
 
     // ---------- P1 授权 ----------
     console.log('\n== P1 授权 ==')
@@ -414,27 +429,27 @@ export async function runAcceptance({
 
     // ---------- P2 读路径 ----------
     console.log('\n== P2 读路径 ==')
-    let target = windows.length ? pickTarget(windows, wanted) : null
+    let p2Target = windows.length ? pickTarget(windows, wanted) : null
     if (windows.length === 0) {
       skip('P2.target', 'P2', 'targets.list 为空（P3 可以启动 Notepad）')
     } else {
-      const picked = await check('P2.target', 'P2', '选中一个白名单窗口', async () => {
-        expect(target, 'targets.list 中没有可用窗口；用 --target 指定或先在桌面打开一个应用')
+      const picked = await check('P2.target', 'P2', '选中一个白名单窗口（记录标题作为证据）', async () => {
+        expect(p2Target, 'targets.list 中没有可用的显式目标窗口')
         return {
-          app: target.app,
-          pid: target.pid,
-          windowId: target.windowId,
-          title: String(target.title ?? '').slice(0, 80),
-          minimized: Boolean(target.minimized),
+          app: p2Target.app,
+          pid: p2Target.pid,
+          windowId: p2Target.windowId,
+          title: String(p2Target.title ?? '').slice(0, 80),
+          minimized: Boolean(p2Target.minimized),
         }
       })
-      if (!picked) target = null
+      if (!picked) p2Target = null
     }
 
-    if (target) {
+    if (p2Target) {
       await check('P2.snapshot-full', 'P2', 'full 快照含 snapshotId/captureId/图片', async () => {
         const snap = await client.call('observe.snapshot', {
-          target: windowTargetOf(target),
+          target: windowTargetOf(p2Target),
           detail: 'full',
           maxDimension: 1280,
         })
@@ -456,7 +471,7 @@ export async function runAcceptance({
 
       await check('P2.snapshot-structure', 'P2', 'structure 快照无图片', async () => {
         const snap = await client.call('observe.snapshot', {
-          target: windowTargetOf(target),
+          target: windowTargetOf(p2Target),
           detail: 'structure',
         })
         expect(snap && typeof snap === 'object', 'snapshot is missing')
@@ -492,12 +507,11 @@ export async function runAcceptance({
 
     // Safety: without an explicit --target, typing always goes into a freshly
     // launched, minimized Notepad buffer, never into a window the user may be
-    // editing. With --target, the caller owns that choice.
-    const targetGiven = target !== null && target !== undefined
-      && !(typeof target === 'string' && !target.trim())
-    let actionTarget = targetGiven ? target : null
+    // editing. With --target, the caller owns that choice and an absent target
+    // fails instead of silently switching to another window.
+    let actionTarget = null
     if (managedLease) {
-      await check('P3.target', 'P3', 'Notepad 窗口存在或可启动', async () => {
+      await check('P3.target', 'P3', '显式目标存在，或新开 Notepad 缓冲区', async () => {
         if (!targetGiven) {
           const launched = await client.call('workspace.launch', { app: DEFAULT_APP, minimize: true })
           expect(launched?.target?.pid, 'launch returned no window target')
@@ -513,14 +527,8 @@ export async function runAcceptance({
         }
         const rows = await client.call('targets.list', {})
         actionTarget = pickTarget(Array.isArray(rows) ? rows : [], wanted)
-        if (actionTarget) {
-          return { app: actionTarget.app, pid: actionTarget.pid, windowId: actionTarget.windowId, launched: false }
-        }
-        const launched = await client.call('workspace.launch', { app: DEFAULT_APP, minimize: true })
-        expect(launched?.target?.pid, 'launch returned no window target')
-        actionTarget = launched.target
-        await sleep(300)
-        return { app: actionTarget.app, pid: actionTarget.pid, windowId: actionTarget.windowId, launched: true }
+        expect(actionTarget, '显式 --target 不存在于白名单窗口列表；不会改启动其他窗口')
+        return { app: actionTarget.app, pid: actionTarget.pid, windowId: actionTarget.windowId, launched: false }
       })
     } else {
       skip('P3.target', 'P3', 'managed 租约未签发')
@@ -591,7 +599,30 @@ export async function runAcceptance({
     if (actionTarget) {
       const probeTarget = windowTargetOf(actionTarget)
 
-      await check('P3.lease-required', 'P3', '无租约 → LEASE_REQUIRED', async () => {
+      if (baseUrl && typeof fetchImpl === 'function') {
+        await check('P3.lease-required', 'P3', '伪造 Bearer 到达 /call → LEASE_REQUIRED', async () => {
+          const response = await fetchImpl(`${baseUrl}/call`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer gui-kit-acceptance-bogus-lease',
+            },
+            body: JSON.stringify({ name: 'targets.list', args: {} }),
+          })
+          let body = null
+          try {
+            body = await response.json()
+          } catch {
+            body = null
+          }
+          expect(body?.code === 'LEASE_REQUIRED', `service returned ${body?.code ?? response.status}`)
+          return { status: response.status, code: body.code }
+        })
+      } else {
+        skip('P3.lease-required', 'P3', '没有 --url，无法直接探测服务的 /call', '伪造 Bearer 到达 /call → LEASE_REQUIRED')
+      }
+
+      await check('P3.local-lease-guard', 'P3', '撤销后客户端本地拒发（观察项）', async () => {
         if (managedLease) {
           await client.revokeLease(managedLease.id)
           const index = leasesToRevoke.indexOf(managedLease.id)
@@ -602,8 +633,8 @@ export async function runAcceptance({
           () => client.call('act.type', { target: probeTarget, text: 'gui-kit-acceptance no-lease probe' }),
           'LEASE_REQUIRED',
         )
-        return { code }
-      })
+        return { code, note: 'client 在无 secret 时本地拒绝，未发请求' }
+      }, { optional: true })
 
       await check('P3.detail-none', 'P3', 'detail none 输入 → DETAIL_NONE', async () => {
         const created = await mint({
@@ -679,6 +710,7 @@ export async function runAcceptance({
           if (response?.ok === true) {
             return {
               code: 'OK',
+              exercised: false,
               note: '没有并发持有者；多租约争用需要人工并发，见 README 边界',
               lease: created.lease.id,
             }
@@ -686,12 +718,13 @@ export async function runAcceptance({
           throw new AcceptanceError('unexpected target-busy result')
         } catch (error) {
           const code = codeOf(error)
-          if (code === 'TARGET_BUSY') return { code, lease: created.lease.id }
+          if (code === 'TARGET_BUSY') return { code, exercised: true, lease: created.lease.id }
           throw error
         }
       }, { observedIf: (actual) => actual?.code === 'OK' })
     } else {
-      skip('P3.lease-required', 'P3', '没有目标窗口')
+      skip('P3.lease-required', 'P3', '没有目标窗口', '伪造 Bearer 到达 /call → LEASE_REQUIRED')
+      skip('P3.local-lease-guard', 'P3', '没有目标窗口', '撤销后客户端本地拒发（观察项）')
       skip('P3.detail-none', 'P3', '没有目标窗口')
       skip('P3.input-denied', 'P3', '没有目标窗口')
       skip('P3.capture-required', 'P3', '没有目标窗口')
@@ -704,14 +737,17 @@ export async function runAcceptance({
       skip('P4.web', 'P4', '需要 --web（启动本地 fixture 和服务端 isolated_new 浏览器）')
     } else {
       let tab = null
+      const webApps = [...new Set([...allowedApps, DEFAULT_BROWSER_APP])]
+      const webDetail = Object.fromEntries(webApps.map((app) => [app, 'full']))
+      const webInput = Object.fromEntries(webApps.map((app) => [app, 'allow']))
       try {
         await check('P4.browser', 'P4', 'workspace.browser isolated_new', async () => {
           fixture = await startFixture()
           const created = await mint({
             mode: 'managed',
-            apps: { allow: [...new Set([...allowedApps, DEFAULT_BROWSER_APP])] },
-            detail: Object.fromEntries([...new Set([...allowedApps, DEFAULT_BROWSER_APP])].map((app) => [app, 'full'])),
-            input: Object.fromEntries([...new Set([...allowedApps, DEFAULT_BROWSER_APP])].map((app) => [app, 'allow'])),
+            apps: { allow: webApps },
+            detail: webDetail,
+            input: webInput,
             defaultInput: 'deny',
             web: { origins: [fixture.origin] },
             ttlMs: 120_000,
@@ -773,7 +809,7 @@ export async function runAcceptance({
       skip('P5.foreground', 'P5', '需要 --allow-foreground（会抢焦点）')
       skip('P5.foreground-input', 'P5', '需要 --allow-foreground（会抢焦点）')
     } else {
-      const focusTarget = target ?? actionTarget
+      const focusTarget = actionTarget && typeof actionTarget === 'object' ? actionTarget : null
       await check('P5.foreground', 'P5', 'exclusive 租约 + workspace.focus', async () => {
         expect(focusTarget, '没有目标窗口')
         const created = await mint({
@@ -821,7 +857,10 @@ export async function runAcceptance({
       return accumulator
     }, {})
     const report = {
-      ok: !results.some((entry) => entry.status === 'failed'),
+      // A skipped-only run is not acceptance success: require at least one
+      // passed/observed phase before `ok` becomes true.
+      ok: !results.some((entry) => entry.status === 'failed')
+        && results.some((entry) => entry.status === 'passed' || entry.status === 'observed'),
       stamp,
       args,
       outDir: out,
@@ -854,7 +893,7 @@ export function parseCliArgs(argv) {
     live: false,
     allowForeground: false,
     web: false,
-    url: DEFAULT_URL,
+    url: process.env.GUI_KIT_URL?.trim() || DEFAULT_URL,
     tokenFile: '',
     leaseFile: '',
     outDir: '',
@@ -912,6 +951,7 @@ async function main(argv) {
       '        [--url URL] [--token-file FILE] [--lease-file FILE] [--out DIR] [--target APP]',
       '',
       '控制 token 也可来自 GUI_KIT_TOKEN，或默认 ~/.gui-kit/token。',
+      '服务地址默认取 GUI_KIT_URL，再退回 http://127.0.0.1:8791。',
       '不带 --live 时 CLI 拒绝执行；runAcceptance(live:false) 只写 skipped 报告。',
     ].join('\n'))
     return
@@ -959,6 +999,7 @@ async function main(argv) {
     allowForeground: options.allowForeground,
     web: options.web,
     target: options.target || null,
+    url: options.url,
   })
   if (!result.report.ok) process.exitCode = 1
 }

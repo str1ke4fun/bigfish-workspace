@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -15,6 +15,14 @@ const WINDOW = Object.freeze({
   bounds: { x: 0, y: 0, width: 800, height: 600 },
   minimized: false,
   onScreen: true,
+})
+
+/** `workspace.launch` must return a different window from the existing one. */
+const LAUNCHED = Object.freeze({
+  ...WINDOW,
+  pid: 3333,
+  windowId: 4444,
+  title: 'Untitled - Notepad',
 })
 
 const TAB = Object.freeze({
@@ -43,6 +51,7 @@ function makeFakeClient(options = {}) {
     failReadbackAfter = 0,
     breakStructure = false,
     typedValue = true,
+    mediaPath = '/tmp/gui-kit-media/window-1.png',
   } = options
   const calls = []
   const leases = new Map()
@@ -151,7 +160,7 @@ function makeFakeClient(options = {}) {
         return {
           ...baseSnapshot(),
           detail: 'full',
-          image: { path: '/tmp/gui-kit-media/window-1.png', width: 800, height: 600 },
+          image: { path: mediaPath, width: 800, height: 600 },
           elements: [
             { ref: 'e1', role: 'menuitem', name: 'File', value: '', actions: ['invoke'], frame: null },
             { ref: 'e2', role: 'edit', name: 'Text editor', value: typed, actions: [], frame: null },
@@ -179,7 +188,7 @@ function makeFakeClient(options = {}) {
         return { ok: true, delivery: 'background' }
       }
 
-      if (name === 'workspace.launch') return { ok: true, target: WINDOW }
+      if (name === 'workspace.launch') return { ok: true, target: LAUNCHED }
       if (name === 'workspace.focus') return { ok: true, focused: true }
       if (name === 'workspace.browser') {
         return { ok: true, ...TAB, target: TAB }
@@ -223,6 +232,32 @@ function callsNamed(client, name) {
   return client.calls.filter((call) => call.name === name)
 }
 
+/** Fake `fetch` for the raw `/call` lease-required probe. */
+function fakeServiceFetch(code = 'LEASE_REQUIRED', status = 401) {
+  const calls = []
+  const impl = async (url, init) => {
+    calls.push({ url, init })
+    return new Response(JSON.stringify({ ok: false, code, message: code }), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  return { calls, impl }
+}
+
+async function runLive(client, outDir, extra = {}) {
+  const service = fakeServiceFetch()
+  const result = await runAcceptance({
+    client,
+    outDir,
+    live: true,
+    url: 'http://gui-kit.test',
+    fetchImpl: service.impl,
+    ...extra,
+  })
+  return { result, service }
+}
+
 test('refuses to run live checks without --live', async (t) => {
   const outDir = tmpOut(t)
   const client = makeFakeClient()
@@ -231,11 +266,14 @@ test('refuses to run live checks without --live', async (t) => {
 
   assert.equal(r.results.length > 0, true, 'a skipped phase list is still reported')
   assert.equal(r.results.every((entry) => entry.status === 'skipped'), true)
+  assert.equal(r.results.every((entry) => typeof entry.reason === 'string' && entry.reason), true)
+  assert.equal(r.results.every((entry) => typeof entry.expected === 'string' && entry.expected), true)
   assert.equal(client.calls.length, 0, 'no client call without --live')
 
   const report = JSON.parse(readFileSync(r.reportPath, 'utf8'))
   assert.equal(report.outDir, outDir)
   assert.equal(report.args.live, false)
+  assert.equal(report.ok, false, 'a skipped-only report is not acceptance success')
   assert.deepEqual(report.counts, { skipped: r.results.length })
   assert.deepEqual(report.results, r.results)
 })
@@ -244,7 +282,7 @@ test('a live run exercises every phase and writes a secret-free report', async (
   const outDir = tmpOut(t)
   const client = makeFakeClient()
 
-  const r = await runAcceptance({ client, outDir, live: true })
+  const { result: r, service } = await runLive(client, outDir)
 
   assert.equal(byId(r.results, 'P0.health').status, 'passed')
   assert.equal(byId(r.results, 'P0.control').status, 'passed')
@@ -255,6 +293,7 @@ test('a live run exercises every phase and writes a secret-free report', async (
   assert.equal(byId(r.results, 'P1.observe-input-denied').actual.code, 'MODE_DENIED')
 
   assert.equal(byId(r.results, 'P2.target').actual.app, 'notepad.exe')
+  assert.equal(byId(r.results, 'P2.target').actual.title, 'Untitled - Notepad')
   const full = byId(r.results, 'P2.snapshot-full')
   assert.equal(full.actual.snapshotId, 's1')
   assert.equal(full.actual.captureId, 'c1')
@@ -266,10 +305,14 @@ test('a live run exercises every phase and writes a secret-free report', async (
   assert.equal(byId(r.results, 'P3.click-background').status, 'passed')
 
   assert.equal(byId(r.results, 'P3.lease-required').actual.code, 'LEASE_REQUIRED')
+  assert.equal(service.calls.length, 1)
+  assert.match(service.calls[0].init.headers.Authorization, /^Bearer gui-kit-acceptance-bogus/)
+  assert.equal(byId(r.results, 'P3.local-lease-guard').status, 'observed')
   assert.equal(byId(r.results, 'P3.detail-none').actual.code, 'DETAIL_NONE')
   assert.equal(byId(r.results, 'P3.input-denied').actual.code, 'INPUT_DENIED')
   assert.equal(byId(r.results, 'P3.capture-required').actual.code, 'CAPTURE_REQUIRED')
   assert.equal(byId(r.results, 'P3.target-busy').actual.code, 'TARGET_BUSY')
+  assert.equal(byId(r.results, 'P3.target-busy').actual.exercised, true)
 
   assert.equal(byId(r.results, 'P4.web').status, 'skipped')
   assert.equal(callsNamed(client, 'workspace.browser').length, 0)
@@ -283,13 +326,47 @@ test('a live run exercises every phase and writes a secret-free report', async (
   assert.equal(report.counts.failed ?? 0, 0, JSON.stringify(report.results.filter((x) => x.status === 'failed')))
   assert.equal(typeof report.stamp, 'string')
   assert.equal(report.args.live, true)
+  assert.equal(report.ok, true)
+})
+
+test('a default live run types into the freshly launched Notepad, not the existing window', async (t) => {
+  const outDir = tmpOut(t)
+  const client = makeFakeClient()
+
+  const { result: r } = await runLive(client, outDir)
+
+  assert.equal(callsNamed(client, 'workspace.launch').length, 1)
+  const launches = callsNamed(client, 'workspace.launch')
+  assert.equal(launches[0].args.minimize, true)
+  const target = byId(r.results, 'P3.target')
+  assert.equal(target.actual.launched, true)
+  assert.equal(target.actual.pid, LAUNCHED.pid)
+  assert.equal(byId(r.results, 'P2.target').actual.pid, WINDOW.pid, 'P2 is still read-only on the existing window')
+
+  const typed = callsNamed(client, 'act.type')
+  // The first act.type is the P1 observe probe against the existing window;
+  // every later typing action (P3 marker, matrix probes) must use the launch.
+  assert.equal(typed[0].args.target?.pid, WINDOW.pid)
+  assert.equal(typed.length > 1, true)
+  assert.equal(typed.slice(1).every((call) => call.args.target?.pid === LAUNCHED.pid), true)
+})
+
+test('an explicit target that is absent fails instead of launching another window', async (t) => {
+  const outDir = tmpOut(t)
+  const client = makeFakeClient()
+
+  const { result: r } = await runLive(client, outDir, { target: 'Code.exe' })
+
+  assert.equal(byId(r.results, 'P3.target').status, 'failed')
+  assert.equal(byId(r.results, 'P3.type').status, 'skipped')
+  assert.equal(callsNamed(client, 'workspace.launch').length, 0)
 })
 
 test('foreground checks only run with allowForeground', async (t) => {
   const outDir = tmpOut(t)
   const client = makeFakeClient()
 
-  const r = await runAcceptance({ client, outDir, live: true, allowForeground: true })
+  const { result: r } = await runLive(client, outDir, { allowForeground: true })
 
   assert.equal(byId(r.results, 'P5.foreground').status, 'passed')
   assert.equal(byId(r.results, 'P5.foreground-input').status, 'passed')
@@ -301,7 +378,7 @@ test('the web phase is opt-in and captures browser evidence when enabled', async
   const outDir = tmpOut(t)
   const client = makeFakeClient()
 
-  const r = await runAcceptance({ client, outDir, live: true, web: true })
+  const { result: r } = await runLive(client, outDir, { web: true })
 
   assert.equal(callsNamed(client, 'workspace.browser').length, 1)
   assert.equal(byId(r.results, 'P4.browser').status, 'passed')
@@ -311,19 +388,26 @@ test('the web phase is opt-in and captures browser evidence when enabled', async
   assert.equal(byId(r.results, 'P4.web'), undefined, 'the group skip is replaced by real checks')
 })
 
-test('a failed check keeps the latest screenshot as evidence', async (t) => {
+test('a failed check keeps the latest screenshot copied into outDir as evidence', async (t) => {
   const outDir = tmpOut(t)
+  const mediaDir = tmpOut(t)
+  const mediaPath = join(mediaDir, 'window-1.png')
+  writeFileSync(mediaPath, 'fake-png-bytes')
   const client = makeFakeClient({
+    mediaPath,
     failReadback: true,
     failReadbackAfter: 1,
     typeUnavailable: false,
   })
 
-  const r = await runAcceptance({ client, outDir, live: true })
+  const { result: r } = await runLive(client, outDir)
 
   const readback = byId(r.results, 'P3.type-readback')
+  const expectedEvidence = join(outDir, 'P2-full.png')
   assert.equal(readback.status, 'failed')
-  assert.equal(readback.evidence, '/tmp/gui-kit-media/window-1.png')
+  assert.equal(readback.evidence, expectedEvidence)
+  assert.equal(existsSync(expectedEvidence), true)
+  assert.equal(readFileSync(expectedEvidence, 'utf8'), 'fake-png-bytes')
   assert.equal(byId(r.results, 'P2.snapshot-full').status, 'passed', 'earlier evidence survives')
 
   const report = JSON.parse(readFileSync(r.reportPath, 'utf8'))
@@ -335,7 +419,7 @@ test('a BACKGROUND_UNAVAILABLE typing result is observed, not failed', async (t)
   const outDir = tmpOut(t)
   const client = makeFakeClient({ typeUnavailable: true })
 
-  const r = await runAcceptance({ client, outDir, live: true })
+  const { result: r } = await runLive(client, outDir)
 
   const type = byId(r.results, 'P3.type')
   assert.equal(type.status, 'observed')

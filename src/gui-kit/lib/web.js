@@ -254,12 +254,28 @@ function assertWebGrant(lease) {
 /**
  * Exact-origin check on the URL reported by the driver. Missing/invalid URLs
  * and non-http(s) schemes never match, so this fails closed.
+ *
+ * `allowInitial` is reserved for a freshly prepared isolated profile: the
+ * driver owns the first page (`about:blank` / `chrome://newtab` / no URL yet),
+ * so it cannot match a lease origin. Navigation still enforces the destination
+ * origin, and existing-profile binds never set this flag.
  */
-function assertOrigin(lease, url) {
+function assertOrigin(lease, url, { allowInitial = false } = {}) {
+  if (allowInitial && isDriverOwnedInitialUrl(url)) return
   // `safeUrl` drops userinfo; `isOriginAllowed` then compares scheme/host/port.
   if (!isOriginAllowed(safeUrl(url), lease?.web?.origins)) {
     throw new GuiError('ORIGIN_NOT_ALLOWED', 'tab origin is not allowed')
   }
+}
+
+/** The browser-owned first page of an isolated profile (or no URL yet). */
+function isDriverOwnedInitialUrl(value) {
+  const text = asString(value).trim().toLowerCase()
+  if (!text) return true
+  return text === 'about:blank'
+    || text === 'about:newtab'
+    || text === 'chrome://newtab'
+    || text === 'edge://newtab'
 }
 
 /** URLs never echo credentials embedded in userinfo. */
@@ -506,7 +522,9 @@ export async function prepareBrowser({
   // The state is authoritative: it reports the live tab ids and URL.
   const ids = tabIdsOf(statePayload, preparedPayload)
   const browserPid = browserPidOf(statePayload, preparedPayload)
-  assertOrigin(lease, urlOf(statePayload))
+  // An isolated profile opens on a browser-owned page; only that first page is
+  // exempt. Once navigation happens, readTabState/preflight enforce origins.
+  assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
   const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
   return targetResult(target)
@@ -738,7 +756,7 @@ function targetCopy(target) {
 }
 
 /** One state read whose URL is checked against the lease before it is used. */
-async function readTabState({ driver, lease, target, extra, fallback }) {
+async function readTabState({ driver, lease, target, extra, fallback, allowInitial = false }) {
   const result = await callBrowser(driver, 'get_browser_state', {
     ...tabArgs(target),
     ...extra,
@@ -746,13 +764,13 @@ async function readTabState({ driver, lease, target, extra, fallback }) {
   const state = payloadOf(result)
   assertStateTarget(state, target)
   const url = urlOf(state)
-  assertOrigin(lease, url)
+  assertOrigin(lease, url, { allowInitial })
   return { state, url, result }
 }
 
 /** Re-check the current page origin before every action. */
-async function preflightTab({ driver, lease, target }) {
-  return readTabState({ driver, lease, target })
+async function preflightTab({ driver, lease, target, allowInitial = false }) {
+  return readTabState({ driver, lease, target, allowInitial })
 }
 
 /** `observe` leases may never drive web input, even outside the service. */
@@ -1149,8 +1167,11 @@ export async function webNavigate({ driver, lease, target, url } = {}) {
   const destination = requireNavigationUrl(url)
   assertOrigin(lease, destination)
 
-  // Fail closed when the bound page itself has moved off the allowlist.
-  await preflightTab({ driver, lease, target })
+  // Fail closed when the bound page itself has moved off the allowlist, but
+  // let navigation start from the browser-owned page of a fresh profile. The
+  // destination above is already checked, and the post-state below is not
+  // allowed the initial-page exemption.
+  await preflightTab({ driver, lease, target, allowInitial: true })
 
   await callBrowser(driver, 'browser_navigate', {
     ...tabArgs(target),

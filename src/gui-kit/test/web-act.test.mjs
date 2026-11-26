@@ -192,6 +192,41 @@ test('navigation re-checks the live origin, then navigates and returns the new U
   })
 })
 
+test('navigation can start from the browser-owned initial page', async () => {
+  let reads = 0
+  const driver = fakeDriver({
+    state: () => {
+      reads += 1
+      return reads === 1
+        ? browserState({ url: 'about:blank', title: 'New Tab' })
+        : browserState({ url: ALLOWED, title: 'Page' })
+    },
+  })
+
+  const out = await webNavigate({
+    driver,
+    lease: webLease({ defaultDetail: 'full' }),
+    target: TAB,
+    url: ALLOWED,
+  })
+
+  assert.equal(out.url, ALLOWED)
+  assert.deepEqual(driver.calls.map((call) => call.tool), [
+    'get_browser_state',
+    'browser_navigate',
+    'get_browser_state',
+  ])
+})
+
+test('navigation from a disallowed http page still fails at preflight', async () => {
+  const driver = fakeDriver({ state: browserState({ url: 'https://evil.example/' }) })
+  await assert.rejects(
+    () => webNavigate({ driver, lease: webLease(), target: TAB, url: ALLOWED }),
+    (err) => err.code === 'ORIGIN_NOT_ALLOWED',
+  )
+  assert.deepEqual(driver.calls.map((call) => call.tool), ['get_browser_state'])
+})
+
 test('navigation hides the title and query/fragment at structure', async () => {
   let reads = 0
   const driver = fakeDriver({

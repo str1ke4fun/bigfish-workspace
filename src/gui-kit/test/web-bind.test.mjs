@@ -255,8 +255,18 @@ test('a tab origin outside lease.web.origins is ORIGIN_NOT_ALLOWED', async () =>
   )
 })
 
-test('a missing or invalid tab URL fails closed as ORIGIN_NOT_ALLOWED', async () => {
-  for (const url of [undefined, '', 'not a url', 'about:blank']) {
+test('isolated prepare accepts a browser-owned initial page', async () => {
+  for (const url of [undefined, '', 'about:blank', 'chrome://newtab']) {
+    const driver = fakeDriver({
+      state: { structuredContent: { target_id: 'T-1', tab_id: 'tab-9', url } },
+    })
+    const r = await prepareBrowser({ driver, lease: webLease(), mode: 'isolated_new', allowLaunch: true })
+    assert.equal(r.targetId, 'T-1', `url=${String(url)}`)
+  }
+})
+
+test('a non-initial malformed tab URL fails closed as ORIGIN_NOT_ALLOWED', async () => {
+  for (const url of ['not a url', 'about:config', 'file:///etc/passwd']) {
     const driver = fakeDriver({
       state: { structuredContent: { target_id: 'T-1', tab_id: 'tab-9', url } },
     })
@@ -333,6 +343,27 @@ test('bind refuses an origin outside the lease allowlist', async () => {
     () => bindBrowser({ driver, lease: webLease(), pid: 555, windowId: 20 }),
     (err) => err.code === 'ORIGIN_NOT_ALLOWED',
   )
+})
+
+test('existing-profile bind still refuses a browser-owned initial page', async () => {
+  for (const url of ['about:blank', 'chrome://newtab', '']) {
+    const driver = fakeDriver({
+      prepare: { structuredContent: { browser_pid: 555, window_id: 20 } },
+      state: {
+        structuredContent: {
+          browser_pid: 555,
+          target_id: 'T-2',
+          tab_id: 'tab-3',
+          url,
+        },
+      },
+    })
+    await assert.rejects(
+      () => bindBrowser({ driver, lease: webLease(), pid: 555, windowId: 20 }),
+      (err) => err.code === 'ORIGIN_NOT_ALLOWED',
+      `url=${JSON.stringify(url)}`,
+    )
+  }
 })
 
 test('bind refuses a driver-reported browser pid different from the caller pid', async () => {
