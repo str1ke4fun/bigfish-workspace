@@ -335,3 +335,31 @@ test('dispose during start closes the pending client and never reconnects', asyn
   assert.equal(driver.status().pid, 0)
   assert.equal(instance.closed, true)
 })
+
+test('onExit fires on an unexpected child exit, never on dispose', async () => {
+  const exits = []
+  const factory = fakeClientFactory()
+  const { driver } = makeDriver({
+    createClient: factory,
+    onExit: (error) => exits.push(error),
+  })
+
+  await driver.start()
+  driver.dispose()
+  assert.equal(exits.length, 0, 'a normal stop is not an unexpected exit')
+
+  const secondFactory = fakeClientFactory()
+  const second = createDriver({
+    exe: fakeExe,
+    env: {},
+    spawn: fakeSpawn(),
+    createClient: secondFactory,
+    onExit: (error) => exits.push(error),
+  })
+  await second.start()
+  secondFactory.instance().exit(new Error('child crashed'))
+
+  assert.equal(exits.length, 1)
+  assert.equal(exits[0].message, 'child crashed')
+  second.dispose()
+})

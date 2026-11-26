@@ -22,6 +22,7 @@ import { GuiError } from './errors.js'
  *   setDriver(exe: string): Promise<object>,
  *   state(): Promise<object>,
  *   call(name: string, args?: object): Promise<unknown>,
+ *   media(id: string): Promise<{ contentType: string, buffer: Buffer }>,
  *   mediaUrl(id: string): string,
  * }}
  */
@@ -45,6 +46,14 @@ export function createClient({ url, token, lease, fetch = globalThis.fetch } = {
     return token ? { 'X-Control-Token': token } : {}
   }
 
+  /** Encode each media-id segment while keeping its `/` separators. */
+  function encodeMediaId(id) {
+    return String(id ?? '')
+      .split('/')
+      .map((part) => encodeURIComponent(part))
+      .join('/')
+  }
+
   /** Perform one request, map HTTP/GuiError bodies back to GuiError throws. */
   async function request(path, { method = 'GET', body, headers = {} } = {}) {
     const init = { method, headers: { ...headers } }
@@ -57,7 +66,7 @@ export function createClient({ url, token, lease, fetch = globalThis.fetch } = {
     try {
       response = await fetch(`${base}${path}`, init)
     } catch (error) {
-      throw new GuiError('DRIVER_NOT_CONNECTED', `gui-kit is unreachable: ${String(error?.message ?? error).slice(0, 200)}`, {
+      throw new GuiError('GUI_KIT_UNAVAILABLE', `gui-kit is unreachable: ${String(error?.message ?? error).slice(0, 200)}`, {
         retryable: true,
         cause: error,
       })
@@ -152,12 +161,51 @@ export function createClient({ url, token, lease, fetch = globalThis.fetch } = {
     return result
   }
 
+  /**
+   * Fetch a captured media file with the lease secret. Returns the bytes and
+   * the server-declared content type; throwing keeps the wire error code.
+   * @param {string} id Media id as returned by observe/display.
+   */
+  async function media(id) {
+    if (!secret) throw new GuiError('LEASE_REQUIRED', 'client has no lease secret')
+    const encoded = encodeMediaId(id)
+
+    let response
+    try {
+      response = await fetch(`${base}/media/${encoded}`, {
+        headers: { Authorization: `Bearer ${secret}` },
+      })
+    } catch (error) {
+      throw new GuiError('GUI_KIT_UNAVAILABLE', `gui-kit is unreachable: ${String(error?.message ?? error).slice(0, 200)}`, {
+        retryable: true,
+        cause: error,
+      })
+    }
+
+    if (!response.ok) {
+      const text = await response.text()
+      let data = null
+      try {
+        data = text ? JSON.parse(text) : null
+      } catch {
+        data = null
+      }
+      const error = data?.code
+        ? new GuiError(data.code, data.message || data.code, { retryable: data.retryable })
+        : new GuiError('BAD_ARGS', `HTTP ${response.status}`)
+      error.status = response.status
+      throw error
+    }
+
+    return {
+      contentType: response.headers.get('content-type') ?? '',
+      buffer: Buffer.from(await response.arrayBuffer()),
+    }
+  }
+
+  /** `mediaUrl` needs the lease secret; use `media(id)` to fetch it. */
   function mediaUrl(id) {
-    const encoded = String(id ?? '')
-      .split('/')
-      .map((part) => encodeURIComponent(part))
-      .join('/')
-    return `${base}/media/${encoded}`
+    return `${base}/media/${encodeMediaId(id)}`
   }
 
   return {
@@ -167,6 +215,7 @@ export function createClient({ url, token, lease, fetch = globalThis.fetch } = {
     setDriver,
     state,
     call,
+    media,
     mediaUrl,
   }
 }

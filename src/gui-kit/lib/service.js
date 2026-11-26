@@ -8,12 +8,17 @@
  * Lifecycle:
  *   - the driver starts lazily on the first lease and stops when the last
  *     active lease is revoked or expires;
- *   - a driver failure invalidates every live lease and clears the driver
- *     (fail closed) so no lease outlives its driver;
+ *   - driver starts are single-flight, so two simultaneous first leases cannot
+ *     spawn two children or null each other's winner;
+ *   - a child exit invalidates every live lease immediately (fail closed) via
+ *     the driver's `onExit` callback;
+ *   - a merely disconnected driver (`DRIVER_NOT_CONNECTED`) is reported as a
+ *     retryable 503 without destroying healthy leases;
  *   - lease revocation/expiry hooks release the lease's claims.
  *
  * Security: `call` re-verifies the secret on every request and never clones a
  * verified lease — budget counters are symbol-keyed state attached to it.
+ * Every call writes one content-free audit entry.
  */
 
 import { createAudit } from './audit.js'
@@ -24,20 +29,30 @@ import { createDriver } from './driver.js'
 import { GuiError } from './errors.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
+import { targetKey } from './targets.js'
 
-const DRIVER_FAILURES = new Set([
-  'DRIVER_EXIT',
-  'DRIVER_NOT_FOUND',
-  'DRIVER_NOT_CONNECTED',
-  'DRIVER_TOOLS_MISSING',
-])
-
-function driverFailure(error) {
-  return error instanceof GuiError && DRIVER_FAILURES.has(error.code)
-}
+const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
 
 function messageOf(error) {
   return String(error?.message ?? error).slice(0, 200)
+}
+
+/** Copy caller config so `setDriver` never mutates an object we do not own. */
+function cloneConfig(config) {
+  return {
+    ...config,
+    driver: { ...(config.driver && typeof config.driver === 'object' ? config.driver : {}) },
+  }
+}
+
+/** Content-free target summary: the stable target key, or null. */
+function targetSummary(target) {
+  if (!target || typeof target !== 'object') return null
+  try {
+    return targetKey(target)
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -47,16 +62,17 @@ function messageOf(error) {
  *   root?: string,
  *   config?: object,
  *   now?: () => number,
- *   driverFactory?: (options: { exe: string }) => object,
+ *   driverFactory?: (options: { exe: string, onExit?: Function }) => object,
  *   log?: (message: string) => void,
  * }} [options]
- *   `driverFactory` defaults to `createDriver` and receives `{ exe }`.
+ *   `driverFactory` defaults to `createDriver` and receives `{ exe, onExit }`.
  * @returns {{
  *   start(): Promise<object>,
  *   call(name: string, args: object, secret: string): Promise<unknown>,
  *   mintLease(spec?: object): Promise<{ lease: object, secret: string }>,
  *   revokeLease(id: string): boolean,
  *   setDriver(exe: string): { exe: string },
+ *   setBoundPort(port: number): void,
  *   verify(secret: string): object | null,
  *   mediaPath(id: string): string,
  *   status(): object,
@@ -74,7 +90,7 @@ export function createService({
   if (typeof driverFactory !== 'function') throw new TypeError('driverFactory must be a function')
   if (typeof log !== 'function') throw new TypeError('service log must be a function')
 
-  const settings = config === undefined ? loadConfig(root) : config
+  const settings = config === undefined ? loadConfig(root) : cloneConfig(config)
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
     throw new TypeError('service config must be an object')
   }
@@ -92,7 +108,9 @@ export function createService({
 
   let driver = null
   let capabilities = null
+  let starting = null
   let driverExe = resolveDriverExe({ config: settings })
+  let boundPort = null
   let disposed = false
 
   /** A lease ended: drop its claims and stop the driver if it is now idle. */
@@ -105,6 +123,7 @@ export function createService({
     maybeStopDriver()
   }
 
+  /** Stop an idle driver and clear the handle so `status().driver` is null. */
   function maybeStopDriver() {
     if (!driver) return
     let active
@@ -114,10 +133,13 @@ export function createService({
       return
     }
     if (active > 0) return
+    const stopping = driver
+    driver = null
+    capabilities = null
     try {
-      driver.dispose()
+      stopping.dispose()
     } catch {
-      // Disposal is best effort; the handle is replaced on the next start.
+      // Disposal is best effort; the child is already unreachable.
     }
   }
 
@@ -136,25 +158,54 @@ export function createService({
         // Keep invalidating the rest.
       }
     }
-    if (driver) {
+    const current = driver
+    driver = null
+    capabilities = null
+    if (current) {
       try {
-        driver.dispose()
+        current.dispose()
       } catch {
         // Ignore disposal errors.
       }
     }
-    driver = null
-    capabilities = null
   }
 
-  /** Start the driver if it is not connected and rebuild the capability map. */
-  async function ensureDriver() {
-    if (disposed) throw new GuiError('DRIVER_EXIT', 'service is disposed')
-    if (driver && driver.status().connected) return driver
-
-    let created
+  /** One content-free call audit entry (spec §7.5). */
+  function auditCall(entry) {
     try {
-      created = driverFactory({ exe: driverExe })
+      const pending = audit.write(entry)
+      if (pending && typeof pending.then === 'function') pending.then(undefined, () => {})
+    } catch {
+      // Audit failure never affects the call result.
+    }
+  }
+
+  /**
+   * Create and start a fresh child. Runs under `ensureDriver`'s single-flight.
+   */
+  async function startDriver() {
+    // A disconnected handle is dead weight (normal stop or setDriver); make
+    // sure it is disposed before its replacement is created.
+    if (driver) {
+      const stale = driver
+      driver = null
+      capabilities = null
+      try {
+        stale.dispose()
+      } catch {
+        // Ignore.
+      }
+    }
+
+    let created = null
+    const handleExit = () => {
+      // Only an installed child may invalidate leases; a pre-install exit is
+      // surfaced through `start()` itself.
+      if (created && driver === created) invalidateLeases('driver-failure')
+    }
+
+    try {
+      created = driverFactory({ exe: driverExe, onExit: handleExit })
     } catch (error) {
       throw new GuiError('DRIVER_NOT_FOUND', `driver factory failed: ${messageOf(error)}`, {
         cause: error,
@@ -172,28 +223,69 @@ export function createService({
       } catch {
         // Ignore.
       }
-      driver = null
-      capabilities = null
+      if (driver === created) {
+        driver = null
+        capabilities = null
+      }
       if (error instanceof GuiError) throw error
       throw new GuiError('DRIVER_EXIT', `driver failed to start: ${messageOf(error)}`, {
         cause: error,
       })
     }
 
+    // The service may have been disposed, or the only lease may have been
+    // revoked/expired, while the child was starting. Never install a driver
+    // nobody owns.
+    if (disposed) {
+      try {
+        created.dispose?.()
+      } catch {
+        // Ignore.
+      }
+      throw new GuiError('DRIVER_EXIT', 'service is disposed')
+    }
     if (!created.status().connected) {
       try {
         created.dispose?.()
       } catch {
         // Ignore.
       }
-      driver = null
-      capabilities = null
       throw new GuiError('DRIVER_EXIT', 'driver did not report a connected state')
+    }
+
+    let active = 0
+    try {
+      active = leases.status().active
+    } catch {
+      active = 0
+    }
+    if (active === 0) {
+      try {
+        created.dispose?.()
+      } catch {
+        // Ignore.
+      }
+      throw new GuiError('LEASE_REQUIRED', 'no active lease requires a driver')
     }
 
     driver = created
     capabilities = createCapabilities({ driver, media, leases, claims, now })
     return driver
+  }
+
+  /** Start the driver once, even when several first leases arrive together. */
+  function ensureDriver() {
+    if (disposed) return Promise.reject(new GuiError('DRIVER_EXIT', 'service is disposed'))
+    if (driver && driver.status().connected) return Promise.resolve(driver)
+    if (starting) return starting
+
+    const attempt = startDriver()
+    starting = attempt
+    const clear = () => {
+      if (starting === attempt) starting = null
+    }
+    attempt.then(clear, clear)
+    return attempt
   }
 
   /**
@@ -209,21 +301,72 @@ export function createService({
     return media.resolve(id)
   }
 
-  /** Create a lease and make sure its driver is up before the secret is used. */
-  async function mintLease(spec) {
-    if (disposed) throw new GuiError('DRIVER_EXIT', 'service is disposed')
-    const created = leases.create(spec)
+  /** Record the port the HTTP server actually bound. */
+  function setBoundPort(port) {
+    if (Number.isInteger(port) && port > 0) boundPort = port
+  }
+
+  /** Map a lease that ended during start to the right failure code. */
+  function endedLeaseError(leaseId) {
+    let current = null
     try {
-      await ensureDriver()
-    } catch (error) {
-      try {
-        leases.revoke(created.lease.id, 'driver-unavailable')
-      } catch {
-        // Ignore: the lease is already unusable.
-      }
-      throw error
+      current = leases.get(leaseId)
+    } catch {
+      current = null
     }
-    return created
+    if (!current) return new GuiError('LEASE_REQUIRED', 'lease ended while the driver was starting')
+    if (current.revokedReason === 'expired') {
+      return new GuiError('LEASE_EXPIRED', 'lease expired while the driver was starting')
+    }
+    if (current.revokedReason) {
+      return new GuiError('LEASE_REQUIRED', 'lease was revoked while the driver was starting')
+    }
+    return null
+  }
+
+  /**
+   * Create a lease and make sure its driver is up before the secret is used.
+   *
+   * The returned promise also carries `lease`/`secret` properties so callers
+   * that destructure synchronously still get the public lease; the driver
+   * itself is only guaranteed after awaiting.
+   */
+  function mintLease(spec) {
+    if (disposed) return Promise.reject(new GuiError('DRIVER_EXIT', 'service is disposed'))
+
+    let created
+    try {
+      created = leases.create(spec)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+
+    const run = (async () => {
+      try {
+        await ensureDriver()
+      } catch (error) {
+        if (disposed) throw new GuiError('DRIVER_EXIT', 'service is disposed')
+        const ended = endedLeaseError(created.lease.id)
+        try {
+          leases.revoke(created.lease.id, 'driver-unavailable')
+        } catch {
+          // Ignore: the lease is already unusable.
+        }
+        throw ended ?? error
+      }
+
+      // The lease may have been revoked/expired while the driver was starting
+      // alongside other live leases.
+      const ended = endedLeaseError(created.lease.id)
+      if (ended) throw ended
+      return created
+    })()
+
+    Object.defineProperties(run, {
+      lease: { value: created.lease, enumerable: true },
+      secret: { value: created.secret, enumerable: true },
+    })
+    return run
   }
 
   /**
@@ -241,27 +384,67 @@ export function createService({
       throw new GuiError('BAD_ARGS', 'capability name must be a non-empty string')
     }
 
-    if (!capabilities) {
-      invalidateLeases('driver-unavailable')
-      throw new GuiError('DRIVER_NOT_CONNECTED', 'driver is not connected')
-    }
-    const capability = capabilities.get(name)
+    const capability = capabilities?.get(name)
     if (!capability) {
+      // Without an installed driver we cannot know the registry; report the
+      // retryable gap instead of destroying healthy leases.
+      if (!capabilities) {
+        throw new GuiError('DRIVER_NOT_CONNECTED', 'driver is not connected', {
+          retryable: true,
+        })
+      }
       throw new GuiError('UNKNOWN_CAPABILITY', `unknown capability: ${name}`)
     }
     if (lease.mode === 'observe' && isInputCapability(name)) {
       throw new GuiError('MODE_DENIED', 'observe leases cannot call input capabilities')
     }
-    if (!driver || !driver.status().connected) {
-      invalidateLeases('driver-unavailable')
-      throw new GuiError('DRIVER_NOT_CONNECTED', 'driver is not connected')
+
+    const activeDriver = driver
+    if (!activeDriver || !activeDriver.status().connected) {
+      throw new GuiError('DRIVER_NOT_CONNECTED', 'driver is not connected', {
+        retryable: true,
+      })
     }
 
+    const startedAt = safeNow()
+    let ok = false
+    let code
     try {
-      return await capability(args ?? {}, lease)
+      const result = await capability(args ?? {}, lease)
+      ok = true
+      return result
     } catch (error) {
-      if (driverFailure(error)) invalidateLeases('driver-failure')
+      code = error instanceof GuiError ? error.code : 'INTERNAL'
+      // A real child death invalidates leases. Guard against a stale action
+      // reporting on a driver that has already been replaced.
+      if (
+        driver === activeDriver
+        && error instanceof GuiError
+        && DRIVER_FAILURES.has(error.code)
+      ) {
+        invalidateLeases('driver-failure')
+      }
       throw error
+    } finally {
+      auditCall({
+        kind: 'call',
+        name,
+        leaseId: lease.id,
+        target: targetSummary(args?.target),
+        ok,
+        code,
+        ms: Math.max(0, safeNow() - startedAt),
+      })
+    }
+  }
+
+  /** Clock read used for audit timing; never let a broken clock break a call. */
+  function safeNow() {
+    try {
+      const value = Number(now())
+      return Number.isFinite(value) ? value : 0
+    } catch {
+      return 0
     }
   }
 
@@ -289,22 +472,19 @@ export function createService({
     if (trimmed === driverExe) return { exe: trimmed }
 
     driverExe = trimmed
-    if (settings.driver && typeof settings.driver === 'object') {
-      settings.driver.exe = trimmed
-    } else {
-      settings.driver = { exe: trimmed }
-    }
+    settings.driver.exe = trimmed
 
-    // The configured binary changed; stop the old child. Live leases fail
-    // closed on their next call rather than silently running the old driver.
+    // The configured binary changed; stop the old child. Live leases get a
+    // retryable DRIVER_NOT_CONNECTED on their next call.
     if (driver) {
+      const stale = driver
+      driver = null
+      capabilities = null
       try {
-        driver.dispose()
+        stale.dispose()
       } catch {
         // Ignore.
       }
-      driver = null
-      capabilities = null
     }
     return { exe: trimmed }
   }
@@ -323,7 +503,7 @@ export function createService({
     const leaseStatus = leases.status()
     return {
       ok: true,
-      port: settings.port ?? 8791,
+      port: boundPort ?? settings.port ?? 8791,
       driver: driver ? driver.status() : null,
       leases: { active: leaseStatus.active, total: leaseStatus.total },
       claims: claims.list().length,
@@ -334,15 +514,16 @@ export function createService({
   function dispose() {
     if (disposed) return
     disposed = true
-    if (driver) {
+    const current = driver
+    driver = null
+    capabilities = null
+    if (current) {
       try {
-        driver.dispose()
+        current.dispose()
       } catch {
         // Ignore.
       }
     }
-    driver = null
-    capabilities = null
     leases.dispose()
   }
 
@@ -352,6 +533,7 @@ export function createService({
     mintLease,
     revokeLease,
     setDriver,
+    setBoundPort,
     verify,
     mediaPath,
     status,

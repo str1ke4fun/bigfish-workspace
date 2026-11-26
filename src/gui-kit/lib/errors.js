@@ -14,6 +14,7 @@ const TABLE = [
   ['ORIGIN_NOT_ALLOWED', 403, false],
   ['INPUT_DENIED', 403, false],
   ['DETAIL_NONE', 403, false],
+  ['CONTROL_DENIED', 403, false],
   // 404 — target/web surface missing or not ready
   ['TARGET_GONE', 404, false],
   ['WEB_NOT_READY', 404, true],
@@ -21,6 +22,7 @@ const TABLE = [
   ['NO_NEW_FRAME', 404, true],
   ['WATCH_NOT_FOUND', 404, false],
   ['UNKNOWN_CAPABILITY', 404, false],
+  ['NOT_FOUND', 404, false],
   // 409 — busy, stale or unavailable delivery
   ['TARGET_BUSY', 409, true],
   ['BACKGROUND_UNAVAILABLE', 409, false],
@@ -35,8 +37,10 @@ const TABLE = [
   ['DRIVER_NOT_FOUND', 500, false],
   ['DRIVER_EXIT', 500, true],
   ['DRIVER_TOOLS_MISSING', 500, false],
-  // 503 — driver not connected yet / starting again
+  ['INTERNAL', 500, false],
+  // 503 — driver not connected yet / gui-kit unreachable
   ['DRIVER_NOT_CONNECTED', 503, true],
+  ['GUI_KIT_UNAVAILABLE', 503, true],
 ]
 
 /**

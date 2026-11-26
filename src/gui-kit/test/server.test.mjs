@@ -79,7 +79,8 @@ test('control token is required to mint a lease; call needs the lease secret', a
   const { srv } = await startServer(t)
 
   const no = await fetch(`${srv.url}/control/leases`, post({ body: '{}' }))
-  assert.equal(no.status, 401)
+  assert.equal(no.status, 403)
+  assert.equal((await no.json()).code, 'CONTROL_DENIED')
 
   const mint = await fetch(
     `${srv.url}/control/leases`,
@@ -114,11 +115,45 @@ test('health is unauthenticated; state requires the control token', async (t) =>
   assert.equal((await health.json()).ok, true)
 
   const denied = await fetch(`${srv.url}/control/state`)
-  assert.equal(denied.status, 401)
+  assert.equal(denied.status, 403)
+  assert.equal((await denied.json()).code, 'CONTROL_DENIED')
 
   const state = await fetch(`${srv.url}/control/state`, { headers: { 'X-Control-Token': 'ctrl' } })
   assert.equal(state.status, 200)
   assert.equal((await state.json()).ok, true)
+})
+
+test('a lease secret does not authorize the control plane', async (t) => {
+  const { srv } = await startServer(t)
+
+  const mint = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify({ mode: 'observe' }) }),
+  )
+  const { secret } = await mint.json()
+
+  const spoofed = await fetch(
+    `${srv.url}/control/leases`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ mode: 'exclusive' }),
+    }),
+  )
+  assert.equal(spoofed.status, 403)
+  assert.equal((await spoofed.json()).code, 'CONTROL_DENIED')
+
+  const wrong = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'wrong' }, body: '{}' }),
+  )
+  assert.equal(wrong.status, 403)
+})
+
+test('unknown routes report NOT_FOUND', async (t) => {
+  const { srv } = await startServer(t)
+  const response = await fetch(`${srv.url}/nope`)
+  assert.equal(response.status, 404)
+  assert.equal((await response.json()).code, 'NOT_FOUND')
 })
 
 test('revoke returns 200 and the next call is 401', async (t) => {
@@ -282,4 +317,76 @@ test('a non-enumerable snapshotId is copied into the wire envelope', async (t) =
   const body = await response.json()
   assert.deepEqual(body.result, [])
   assert.equal(body.snapshotId, 'snap-9')
+})
+
+function stubDriver() {
+  let connected = false
+  return {
+    async start() {
+      connected = true
+      return this.status()
+    },
+    async call() {
+      return { structuredContent: { windows: [] } }
+    },
+    status() {
+      return { connected, exe: 'fake.exe', version: '1', pid: connected ? 1 : 0 }
+    },
+    dispose() {
+      connected = false
+    },
+  }
+}
+
+async function startRealServer(t) {
+  const root = mkdtempSync(join(tmpdir(), 'gui-kit-server-real-'))
+  const service = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => stubDriver(),
+  })
+  const srv = createServer({ service, token: 'ctrl', port: 0 })
+  await srv.listen()
+  t.after(async () => {
+    await srv.close()
+    service.dispose()
+    rmSync(root, { recursive: true, force: true })
+  })
+  return { srv, service }
+}
+
+async function mintVia(srv, spec = { mode: 'observe' }) {
+  const response = await fetch(
+    `${srv.url}/control/leases`,
+    post({ headers: { 'X-Control-Token': 'ctrl' }, body: JSON.stringify(spec) }),
+  )
+  assert.equal(response.status, 200)
+  return response.json()
+}
+
+test('status reports the bound port, not the configured one', async (t) => {
+  const { srv } = await startRealServer(t)
+  await mintVia(srv)
+
+  const actualPort = Number(new URL(srv.url).port)
+  assert.ok(actualPort > 0)
+
+  const response = await fetch(`${srv.url}/control/state`, {
+    headers: { 'X-Control-Token': 'ctrl' },
+  })
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.port, actualPort)
+  assert.equal(body.leases.active, 1)
+})
+
+test('media traversal is refused through HTTP', async (t) => {
+  const { srv } = await startRealServer(t)
+  const { secret } = await mintVia(srv)
+
+  const traversal = await fetch(`${srv.url}/media/%2e%2e%2Fetc%2Fpasswd`, {
+    headers: { Authorization: `Bearer ${secret}` },
+  })
+  assert.equal(traversal.status, 400)
+  assert.equal((await traversal.json()).code, 'CAPTURE_INVALID')
 })

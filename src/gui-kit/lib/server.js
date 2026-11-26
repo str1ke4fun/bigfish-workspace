@@ -122,7 +122,7 @@ function respondError(res, error) {
     return
   }
   // Never leak an unexpected error's message over the wire.
-  sendJson(res, 500, {
+  sendJson(res, httpStatusFor('INTERNAL'), {
     ok: false,
     code: 'INTERNAL',
     message: 'internal error',
@@ -169,7 +169,7 @@ export function createServer({ service, token, port = 8791 } = {}) {
   function requireControl(req) {
     const provided = req.headers['x-control-token']
     if (!tokensMatch(provided, token)) {
-      throw new GuiError('LEASE_REQUIRED', 'a valid control token is required')
+      throw new GuiError('CONTROL_DENIED', 'a valid control token is required')
     }
   }
 
@@ -290,7 +290,7 @@ export function createServer({ service, token, port = 8791 } = {}) {
 
     sendJson(res, 404, {
       ok: false,
-      code: 'BAD_ARGS',
+      code: 'NOT_FOUND',
       message: 'not found',
       retryable: false,
     })
@@ -309,6 +309,9 @@ export function createServer({ service, token, port = 8791 } = {}) {
         const address = server.address()
         const actualPort = address && typeof address === 'object' ? address.port : listenPort
         api.url = `http://127.0.0.1:${actualPort}`
+        // Let `service.status()` report the port actually bound, not the
+        // configured default (which may have been 0/occupied).
+        service.setBoundPort?.(actualPort)
         resolve(api)
       })
     })

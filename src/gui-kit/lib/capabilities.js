@@ -18,6 +18,7 @@ import { listWindowTargets, targetKey } from './targets.js'
 import { displaySnapshot, diff, find, snapshot, verify } from './observe.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
+import { GuiError } from './errors.js'
 
 /** Names treated as input for lease-mode gating by the service. */
 const INPUT_NAMES = new Set([
@@ -47,9 +48,35 @@ export function isInputCapability(name) {
   return INPUT_NAMES.has(name)
 }
 
-/** Serialize input on one target key; the action acquires the claim inside. */
-function locked(target, run) {
-  return withTargetLock(targetKey(target), run)
+/**
+ * Serialize input on one target key; the action acquires the claim inside.
+ *
+ * `leases` is re-checked *after* the lock is granted and before any claim or
+ * driver call. A queued call can wait behind an earlier action long enough for
+ * the control plane to revoke its lease; without this check the waiter would
+ * re-acquire a claim and drive host input after revocation.
+ */
+function locked(target, lease, leases, now, run) {
+  return withTargetLock(targetKey(target), () => {
+    assertLeaseLive(lease, leases, now)
+    return run()
+  })
+}
+
+/** Fail if the lease was revoked/expired while this action was queued. */
+function assertLeaseLive(lease, leases, now) {
+  if (!leases || typeof leases.get !== 'function') return
+  const current = leases.get(lease?.id)
+  if (!current) throw new GuiError('LEASE_REQUIRED', 'lease is no longer valid')
+  if (current.revokedReason === 'expired') {
+    throw new GuiError('LEASE_EXPIRED', 'lease expired while the action was queued')
+  }
+  if (current.revokedReason) {
+    throw new GuiError('LEASE_REQUIRED', 'lease was revoked while the action was queued')
+  }
+  if (typeof current.expiresAt === 'number' && now() >= current.expiresAt) {
+    throw new GuiError('LEASE_EXPIRED', 'lease expired while the action was queued')
+  }
 }
 
 /**
@@ -114,7 +141,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     maxDimension: args.maxDimension,
   }))
 
-  map.set('act.click', async (args = {}, lease) => locked(args.target, () => click({
+  map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,
     lease,
     claims,
@@ -129,7 +156,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.type', async (args = {}, lease) => locked(args.target, () => typeText({
+  map.set('act.type', async (args = {}, lease) => locked(args.target, lease, leases, now, () => typeText({
     driver,
     lease,
     claims,
@@ -141,7 +168,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.key', async (args = {}, lease) => locked(args.target, () => pressKey({
+  map.set('act.key', async (args = {}, lease) => locked(args.target, lease, leases, now, () => pressKey({
     driver,
     lease,
     claims,
@@ -152,7 +179,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.scroll', async (args = {}, lease) => locked(args.target, () => scroll({
+  map.set('act.scroll', async (args = {}, lease) => locked(args.target, lease, leases, now, () => scroll({
     driver,
     lease,
     claims,
@@ -164,7 +191,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.drag', async (args = {}, lease) => locked(args.target, () => drag({
+  map.set('act.drag', async (args = {}, lease) => locked(args.target, lease, leases, now, () => drag({
     driver,
     lease,
     claims,
@@ -176,7 +203,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.menu', async (args = {}, lease) => locked(args.target, () => invokeMenu({
+  map.set('act.menu', async (args = {}, lease) => locked(args.target, lease, leases, now, () => invokeMenu({
     driver,
     lease,
     claims,
@@ -186,7 +213,7 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     delivery: args.delivery,
   })))
 
-  map.set('act.set_value', async (args = {}, lease) => locked(args.target, () => setValue({
+  map.set('act.set_value', async (args = {}, lease) => locked(args.target, lease, leases, now, () => setValue({
     driver,
     lease,
     claims,

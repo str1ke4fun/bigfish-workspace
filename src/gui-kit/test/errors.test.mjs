@@ -23,6 +23,7 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     ORIGIN_NOT_ALLOWED: 403,
     INPUT_DENIED: 403,
     DETAIL_NONE: 403,
+    CONTROL_DENIED: 403,
     TARGET_BUSY: 409,
     TARGET_GONE: 404,
     CAPTURE_REQUIRED: 400,
@@ -34,8 +35,11 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     DRIVER_NOT_FOUND: 500,
     DRIVER_EXIT: 500,
     DRIVER_TOOLS_MISSING: 500,
+    INTERNAL: 500,
     DRIVER_NOT_CONNECTED: 503,
+    GUI_KIT_UNAVAILABLE: 503,
     UNKNOWN_CAPABILITY: 404,
+    NOT_FOUND: 404,
     WEB_NOT_READY: 404,
     WEB_BIND_FAILED: 404,
     NO_NEW_FRAME: 404,
@@ -46,8 +50,12 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     assert.equal(httpStatusFor(code), status, code)
   }
   assert.equal(CODES.DRIVER_NOT_CONNECTED.retryable, true)
+  assert.equal(CODES.GUI_KIT_UNAVAILABLE.retryable, true)
   assert.equal(CODES.TOOL_NOT_ALLOWED.retryable, false)
   assert.equal(CODES.UNKNOWN_CAPABILITY.retryable, false)
+  assert.equal(CODES.CONTROL_DENIED.retryable, false)
+  assert.equal(CODES.NOT_FOUND.retryable, false)
+  assert.equal(CODES.INTERNAL.retryable, false)
 })
 
 test('GuiError carries details, retryability and a JSON form', () => {

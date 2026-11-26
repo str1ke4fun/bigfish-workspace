@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -7,7 +8,7 @@ import { createClient } from '../lib/client.js'
 import { createServer } from '../lib/server.js'
 import { GuiError } from '../lib/errors.js'
 
-function createFakeService() {
+function createFakeService({ mediaPath } = {}) {
   const bySecret = new Map()
   let seq = 0
   return {
@@ -42,7 +43,7 @@ function createFakeService() {
       return bySecret.get(secret) ?? null
     },
     mediaPath(id) {
-      return join(tmpdir(), 'gui-kit-client-missing', id)
+      return mediaPath ?? join(tmpdir(), 'gui-kit-client-missing', id)
     },
     async call(name, args, secret) {
       if (!bySecret.has(secret)) throw new GuiError('LEASE_REQUIRED', 'no lease')
@@ -57,8 +58,8 @@ function createFakeService() {
   }
 }
 
-async function startServer(t) {
-  const srv = createServer({ service: createFakeService(), token: 'ctrl', port: 0 })
+async function startServer(t, options) {
+  const srv = createServer({ service: createFakeService(options), token: 'ctrl', port: 0 })
   await srv.listen()
   t.after(() => srv.close())
   return srv
@@ -124,5 +125,42 @@ test('revoking the stored lease clears the client secret', async (t) => {
   await assert.rejects(
     () => c.call('targets.list', {}),
     (err) => err instanceof GuiError && err.code === 'LEASE_REQUIRED',
+  )
+})
+
+test('client media() fetches bytes with the lease secret', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gui-kit-client-media-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'frame.png')
+  writeFileSync(file, 'fake-image-bytes')
+
+  const srv = await startServer(t, { mediaPath: file })
+  const c = createClient({ url: srv.url, token: 'ctrl' })
+
+  await assert.rejects(
+    () => c.media('2026-01-01/frame.png'),
+    (err) => err instanceof GuiError && err.code === 'LEASE_REQUIRED',
+  )
+
+  await c.createLease({ mode: 'observe' })
+  const out = await c.media('2026-01-01/frame.png')
+  assert.equal(out.contentType, 'image/png')
+  assert.equal(out.buffer.toString('utf8'), 'fake-image-bytes')
+})
+
+test('client reports an unreachable service as GUI_KIT_UNAVAILABLE', async () => {
+  const c = createClient({
+    url: 'http://127.0.0.1:1',
+    token: 'ctrl',
+    fetch: async () => {
+      throw new Error('connection refused')
+    },
+  })
+
+  await assert.rejects(
+    () => c.createLease({ mode: 'observe' }),
+    (err) => err instanceof GuiError
+      && err.code === 'GUI_KIT_UNAVAILABLE'
+      && err.retryable === true,
   )
 })

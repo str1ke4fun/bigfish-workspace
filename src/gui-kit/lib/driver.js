@@ -87,6 +87,9 @@ export function scrubEnv(env = process.env) {
  * @param {Function} [options.createClient] Factory matching `createMcpStdioClient`.
  * @param {Function} [options.log] Diagnostic sink.
  * @param {Function} [options.now] Clock used to time the successful start log.
+ * @param {(error?: unknown) => void} [options.onExit] Called once when the
+ *   child exits unexpectedly (never on a normal `dispose()`), after the handle
+ *   has disconnected and rejected in-flight calls.
  */
 export function createDriver({
   exe = '',
@@ -95,6 +98,7 @@ export function createDriver({
   createClient = createMcpStdioClient,
   log = () => {},
   now = Date.now,
+  onExit,
 } = {}) {
   const exePath = String(exe ?? '').trim()
   const exeDir = exePath ? dirname(exePath) : ''
@@ -188,6 +192,14 @@ export function createDriver({
           connected = false
           const reason = String(err?.message ?? err ?? 'unknown')
           rejectAllInFlight(new GuiError('DRIVER_EXIT', `driver exited: ${reason}`, { cause: err }))
+          if (typeof onExit === 'function') {
+            try {
+              onExit(err)
+            } catch {
+              // A consumer callback must not break the driver's own fail-closed
+              // handling.
+            }
+          }
         },
       })
       pending = created
