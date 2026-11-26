@@ -81,6 +81,20 @@ function assertLeaseLive(lease, leases, now) {
 }
 
 /**
+ * Read a wire argument that may arrive in camelCase or snake_case. Two
+ * conflicting spellings are a client bug, not a preference: fail closed
+ * rather than silently choosing one.
+ */
+function aliasArg(args, camel, snake) {
+  const hasCamel = args?.[camel] !== undefined
+  const hasSnake = args?.[snake] !== undefined
+  if (hasCamel && hasSnake && args[camel] !== args[snake]) {
+    throw new GuiError('BAD_ARGS', `conflicting ${camel} and ${snake}`)
+  }
+  return hasCamel ? args[camel] : args[snake]
+}
+
+/**
  * Build the core capability map.
  *
  * @param {{
@@ -107,14 +121,14 @@ export function createCapabilities({ driver, media, leases, claims, now = Date.n
     lease,
     mode: args.mode,
     name: args.name,
-    allowLaunch: args.allowLaunch ?? args.allow_launch,
+    allowLaunch: aliasArg(args, 'allowLaunch', 'allow_launch'),
   }))
 
   map.set('web.bind', async (args = {}, lease) => bindBrowser({
     driver,
     lease,
     pid: args.pid,
-    windowId: args.windowId ?? args.window_id,
+    windowId: aliasArg(args, 'windowId', 'window_id'),
   }))
 
   map.set('web.state', async (args = {}, lease) => browserState({

@@ -132,6 +132,69 @@ test('invalid profile modes and missing names are BAD_ARGS before driver traffic
   assert.equal(driver.calls.length, 0)
 })
 
+test('profile names are safe single path components', async () => {
+  const bad = [
+    '../x',
+    '../../etc',
+    '/absolute',
+    '\\absolute',
+    'C:\\Users\\me\\Profile',
+    '.hidden',
+    'a..b',
+    'trailing.',
+    'a b',
+    'a/b',
+    'a\\b',
+    '-leading-dash',
+    'a'.repeat(65),
+  ]
+  const driver = fakeDriver()
+  for (const name of bad) {
+    await assert.rejects(
+      () => prepareBrowser({
+        driver,
+        lease: webLease(),
+        mode: 'isolated_named',
+        name,
+        allowLaunch: true,
+      }),
+      (err) => err.code === 'BAD_ARGS',
+      `name=${JSON.stringify(name)}`,
+    )
+  }
+  await assert.rejects(
+    () => prepareBrowser({
+      driver,
+      lease: webLease(),
+      mode: 'isolated_new',
+      name: 'ignored',
+      allowLaunch: true,
+    }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(driver.calls.length, 0)
+})
+
+test('a prepare result without tab ids falls back to bind-mode state', async () => {
+  const driver = fakeDriver({
+    prepare: { structuredContent: { browser_pid: 9, window_id: 88 } },
+    state: (tool, args) => {
+      assert.deepEqual(args, { pid: 9, window_id: 88 })
+      return {
+        structuredContent: {
+          browser_pid: 9,
+          target_id: 'T-9',
+          tab_id: 'tab-88',
+          url: ALLOWED,
+        },
+      }
+    },
+  })
+  const r = await prepareBrowser({ driver, lease: webLease(), mode: 'isolated_new', allowLaunch: true })
+  assert.deepEqual(r.target, { kind: 'tab', browserPid: 9, targetId: 'T-9', tabId: 'tab-88' })
+  assert.deepEqual(callsOf(driver, 'get_browser_state')[0].args, { pid: 9, window_id: 88 })
+})
+
 test('a tab origin outside lease.web.origins is ORIGIN_NOT_ALLOWED', async () => {
   const driver = fakeDriver({
     state: {
@@ -210,6 +273,54 @@ test('existing-profile bind uses pid/window_id and mints ids from the state', as
   assert.deepEqual(state.args, { pid: 555, window_id: 20 })
 })
 
+test('bind refuses an origin outside the lease allowlist', async () => {
+  const driver = fakeDriver({
+    prepare: { structuredContent: { browser_pid: 555, window_id: 20 } },
+    state: {
+      structuredContent: {
+        browser_pid: 555,
+        target_id: 'T-2',
+        tab_id: 'tab-3',
+        url: 'https://evil.example/',
+      },
+    },
+  })
+  await assert.rejects(
+    () => bindBrowser({ driver, lease: webLease(), pid: 555, windowId: 20 }),
+    (err) => err.code === 'ORIGIN_NOT_ALLOWED',
+  )
+})
+
+test('bind refuses a driver-reported browser pid different from the caller pid', async () => {
+  const driver = fakeDriver({
+    prepare: { structuredContent: { browser_pid: 999, window_id: 20 } },
+    state: {
+      structuredContent: {
+        browser_pid: 999,
+        target_id: 'T-2',
+        tab_id: 'tab-3',
+        url: ALLOWED,
+      },
+    },
+  })
+  await assert.rejects(
+    () => bindBrowser({ driver, lease: webLease(), pid: 555, windowId: 20 }),
+    (err) => err.code === 'WEB_BIND_FAILED',
+  )
+})
+
+test('windowId must be a string or finite number', async () => {
+  const driver = fakeDriver()
+  for (const windowId of [true, {}, [], Number.NaN]) {
+    await assert.rejects(
+      () => bindBrowser({ driver, lease: webLease(), pid: 555, windowId }),
+      (err) => err.code === 'BAD_ARGS',
+      `windowId=${String(windowId)}`,
+    )
+  }
+  assert.equal(driver.calls.length, 0)
+})
+
 test('existing-profile bind without the driver grant passes WEB_BIND_FAILED through', async () => {
   const driver = fakeDriver({ prepare: errorResult('web_bind_failed') })
   await assert.rejects(
@@ -240,6 +351,19 @@ test('a transport failure is a retryable DRIVER_EXIT', async () => {
   await assert.rejects(
     () => prepareBrowser({ driver, lease: webLease(), mode: 'isolated_new', allowLaunch: true }),
     (err) => err.code === 'DRIVER_EXIT' && err.retryable === true,
+  )
+})
+
+test('verbose free-text driver errors do not become lease-invalidating DRIVER_EXIT', async () => {
+  const driver = fakeDriver({
+    prepare: {
+      isError: true,
+      content: [{ type: 'text', text: 'transport timeout: socket closed by peer' }],
+    },
+  })
+  await assert.rejects(
+    () => prepareBrowser({ driver, lease: webLease(), mode: 'isolated_new', allowLaunch: true }),
+    (err) => err.code === 'WEB_BIND_FAILED' && err.code !== 'DRIVER_EXIT',
   )
 })
 
@@ -290,7 +414,39 @@ test('web state refuses a disallowed origin from the fresh state', async () => {
   )
 })
 
-test('screenshot is requested only when asked and is stored through media', async () => {
+test('web state refuses a state payload for a different tab', async () => {
+  const driver = fakeDriver({
+    state: {
+      structuredContent: {
+        target_id: 'T-1',
+        tab_id: 'tab-other',
+        url: ALLOWED,
+      },
+    },
+  })
+  await assert.rejects(
+    () => browserState({ driver, lease: webLease(), target: TAB }),
+    (err) => err.code === 'TARGET_GONE',
+  )
+})
+
+test('web state strips credentials from the returned URL', async () => {
+  const driver = fakeDriver({
+    state: {
+      structuredContent: {
+        target_id: 'T-1',
+        tab_id: 'tab-9',
+        url: 'https://user:secret@app.example.com/dashboard',
+        title: 'Dashboard',
+      },
+    },
+  })
+  const out = await browserState({ driver, lease: webLease(), target: TAB })
+  assert.equal(out.url, 'https://app.example.com/dashboard')
+  assert.equal(out.url.includes('secret'), false)
+})
+
+test('screenshot state is fetched only after the origin check and stored through media', async () => {
   const saved = []
   const media = {
     async saveImage(buffer, options) {
@@ -312,17 +468,73 @@ test('screenshot is requested only when asked and is stored through media', asyn
   })
 
   const out = await browserState({ driver, lease: webLease(), target: TAB, screenshot: true, media })
-  assert.deepEqual(out.image, { path: '/media/web-shot.png' })
+  assert.deepEqual(out, {
+    url: ALLOWED,
+    title: 'Dashboard',
+    image: { path: '/media/web-shot.png' },
+  })
   assert.equal(saved.length, 1)
   assert.deepEqual(saved[0].buffer, png)
   assert.equal(saved[0].options.ext, 'png')
-  const [state] = callsOf(driver, 'get_browser_state')
-  assert.equal(state.args.include_screenshot, true)
+
+  const stateCalls = callsOf(driver, 'get_browser_state')
+  assert.equal(stateCalls.length, 2)
+  assert.equal('include_screenshot' in stateCalls[0].args, false)
+  assert.equal(stateCalls[1].args.include_screenshot, true)
 
   const plain = fakeDriver()
   await browserState({ driver: plain, lease: webLease(), target: TAB })
   const [noShot] = callsOf(plain, 'get_browser_state')
   assert.equal('include_screenshot' in noShot.args, false)
+})
+
+test('a requested screenshot without a media store is BAD_ARGS before driver traffic', async () => {
+  const driver = fakeDriver()
+  await assert.rejects(
+    () => browserState({ driver, lease: webLease(), target: TAB, screenshot: true }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(driver.calls.length, 0)
+})
+
+test('a screenshot request that returns no bytes is CAPTURE_INVALID', async () => {
+  const driver = fakeDriver()
+  const media = { saveImage: async () => ({ path: '/media/x.png' }) }
+  await assert.rejects(
+    () => browserState({ driver, lease: webLease(), target: TAB, screenshot: true, media }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  assert.equal(callsOf(driver, 'get_browser_state').length, 2)
+})
+
+test('a screenshot state that moved to a disallowed origin is never stored', async () => {
+  const saved = []
+  const media = {
+    async saveImage() {
+      saved.push(true)
+      return { path: '/media/x.png' }
+    },
+  }
+  const png = Buffer.from('fake-png-bytes')
+  let stateCalls = 0
+  const driver = fakeDriver({
+    state: () => {
+      stateCalls += 1
+      return {
+        structuredContent: {
+          target_id: 'T-1',
+          tab_id: 'tab-9',
+          url: stateCalls === 1 ? ALLOWED : 'https://evil.example/',
+          screenshot_base64: png.toString('base64'),
+        },
+      }
+    },
+  })
+  await assert.rejects(
+    () => browserState({ driver, lease: webLease(), target: TAB, screenshot: true, media }),
+    (err) => err.code === 'ORIGIN_NOT_ALLOWED',
+  )
+  assert.equal(saved.length, 0)
 })
 
 test('web state requires a complete tab target', async () => {
@@ -363,4 +575,64 @@ test('capability registry exposes web.prepare/bind/state as non-input', async ()
   const [prepare] = callsOf(driver, 'browser_prepare')
   assert.equal(prepare.args.profile.mode, 'isolated_named')
   assert.equal(prepare.args.allow_launch, true)
+
+  const bindDriver = fakeDriver({
+    prepare: { structuredContent: { browser_pid: 555, window_id: 20 } },
+    state: {
+      structuredContent: {
+        browser_pid: 555,
+        target_id: 'T-2',
+        tab_id: 'tab-3',
+        url: ALLOWED,
+        title: 'Existing',
+      },
+    },
+  })
+  const bindMap = createCapabilities({
+    driver: bindDriver,
+    media: { saveImage: async () => ({ path: 'x' }) },
+    leases: {},
+    claims: {},
+    now: Date.now,
+  })
+
+  // snake_case window_id forwards to the bind tool call unchanged.
+  const bound = await bindMap.get('web.bind')(
+    { pid: 555, window_id: 20 },
+    webLease(),
+  )
+  assert.equal(bound.targetId, 'T-2')
+  assert.deepEqual(callsOf(bindDriver, 'browser_prepare')[0].args, {
+    pid: 555,
+    window_id: 20,
+    strategy: { kind: 'existing_profile' },
+    allow_launch: false,
+    delivery_mode: 'background',
+  })
+
+  const bindTarget = { kind: 'tab', browserPid: 555, targetId: 'T-2', tabId: 'tab-3' }
+  const state = await bindMap.get('web.state')({ target: bindTarget }, webLease())
+  assert.equal(state.url, ALLOWED)
+  assert.deepEqual(
+    callsOf(bindDriver, 'get_browser_state').at(-1).args,
+    { target_id: 'T-2', tab_id: 'tab-3' },
+  )
+  assert.equal(bindDriver.calls.length, 3)
+
+  // Conflicting aliases are a client bug, not a preference.
+  await assert.rejects(
+    () => bindMap.get('web.bind')(
+      { pid: 555, windowId: 20, window_id: 21 },
+      webLease(),
+    ),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  await assert.rejects(
+    () => map.get('web.prepare')(
+      { mode: 'isolated_new', allowLaunch: true, allow_launch: false },
+      webLease(),
+    ),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(bindDriver.calls.length, 3)
 })

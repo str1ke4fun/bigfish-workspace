@@ -30,6 +30,8 @@ import { isOriginAllowed } from './policy.js'
 import { targetKey } from './targets.js'
 
 const PROFILE_MODES = new Set(['isolated_new', 'isolated_named'])
+/** One path component only: no separators, leading dot, traversal or drives. */
+const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const TITLE_LIMIT = 200
 
 function bad(message) {
@@ -55,9 +57,31 @@ function requireText(value, field) {
 }
 
 /** A required id kept in its original type (window ids may be numeric). */
-function requireId(value, field) {
-  if (isMissing(value) || !asString(value).trim()) bad(`${field} is required`)
-  return value
+function requireWindowId(value, field = 'windowId') {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) bad(`${field} must be a string or finite number`)
+    return value
+  }
+  if (typeof value === 'string') {
+    if (!value.trim()) bad(`${field} is required`)
+    return value
+  }
+  bad(`${field} must be a string or finite number`)
+}
+
+/**
+ * Profile names become directory names on the driver side, so only a single
+ * safe path component is allowed. Rejecting separators, drives, traversal,
+ * leading dots, control characters and overlong names keeps an "isolated"
+ * profile from being pointed at a real browser profile.
+ */
+function requireProfileName(value) {
+  if (typeof value !== 'string') bad('profile name must be a string')
+  const name = value.trim()
+  if (!PROFILE_NAME_RE.test(name) || name.includes('..') || name.endsWith('.')) {
+    bad('profile name must be a safe slug')
+  }
+  return name
 }
 
 /** A required positive integer process id. */
@@ -101,33 +125,58 @@ function payloadOf(result) {
   return result
 }
 
-/** Best-effort short driver error token (never used in a client message). */
+/** A short machine token; verbose free text is never treated as a code. */
+function shortToken(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim()
+  if (!text || text.length > 64) return ''
+  if (!/^[A-Za-z0-9_.:-]+$/.test(text)) return ''
+  return text.toLowerCase()
+}
+
+/**
+ * Best-effort driver error token. Structured `error_code`/`code` fields win;
+ * a short single-token text block is only a last resort and is marked
+ * unstructured so it can never invalidate leases as a driver exit.
+ *
+ * @returns {{ code: string, structured: boolean }}
+ */
 function errorCodeOf(result) {
   const payload = payloadOf(result)
-  const raw = payload.error_code ?? payload.errorCode ?? payload.code ?? payload.error
-  if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase()
-  if (raw && typeof raw === 'object') {
-    const nested = raw.error_code ?? raw.errorCode ?? raw.code
-    if (typeof nested === 'string' && nested.trim()) return nested.trim().toLowerCase()
+  const structured = shortToken(payload.error_code ?? payload.errorCode)
+  if (structured) return { code: structured, structured: true }
+  const code = shortToken(payload.code)
+  if (code) return { code, structured: true }
+  const error = payload.error
+  if (typeof error === 'string') {
+    const token = shortToken(error)
+    if (token) return { code: token, structured: true }
+  } else if (error && typeof error === 'object') {
+    const nested = shortToken(error.error_code ?? error.errorCode ?? error.code)
+    if (nested) return { code: nested, structured: true }
   }
   const content = Array.isArray(result?.content) ? result.content : []
   for (const block of content) {
-    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-      return block.text.trim().toLowerCase()
-    }
+    if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    const token = shortToken(block.text)
+    if (token) return { code: token, structured: false }
   }
-  return ''
+  return { code: '', structured: false }
 }
 
 /**
  * Map a driver error token onto the gui-kit vocabulary. The message stays
  * generic so raw driver text (which may echo page data) never reaches callers.
  *
+ * Only structured codes may become `DRIVER_EXIT`: a verbose/free-text timeout
+ * or socket message must not invalidate every lease in the service.
+ *
  * @param {string} code
  * @param {string} tool
  * @param {string} fallback Code used when the token is unrecognized.
+ * @param {{ structured?: boolean }} [options]
  */
-function mappedError(code, tool, fallback) {
+function mappedError(code, tool, fallback, { structured = true } = {}) {
   const text = asString(code).toLowerCase()
   const message = `driver ${tool} failed`
   if (/web_bind_failed|bind_failed|existing_profile_not_allowed|profile_bind_failed/.test(text)) {
@@ -139,7 +188,7 @@ function mappedError(code, tool, fallback) {
   if (/web_not_ready|browser_not_ready|launch_failed|launch_timeout|not_ready/.test(text)) {
     return new GuiError('WEB_NOT_READY', message)
   }
-  if (/(driver_exit|driver_not_connected|driver_not_found|transport|econnreset|econnrefused|epipe|timeout|socket|closed)/.test(text)) {
+  if (structured && /(driver_exit|driver_not_connected|driver_not_found|transport|econnreset|econnrefused|epipe|timeout|socket|closed)/.test(text)) {
     return new GuiError('DRIVER_EXIT', message, { retryable: true })
   }
   if (/(target_gone|tab_not_found|target_not_found|no_such_target|no_such_tab|window_not_found|not_found)/.test(text)) {
@@ -173,7 +222,10 @@ async function callBrowser(driver, tool, args, fallback) {
     })
   }
 
-  if (result?.isError) throw mappedError(errorCodeOf(result), tool, fallback)
+  if (result?.isError) {
+    const info = errorCodeOf(result)
+    throw mappedError(info.code, tool, fallback, { structured: info.structured })
+  }
   return result
 }
 
@@ -190,8 +242,23 @@ function assertWebGrant(lease) {
  * and non-http(s) schemes never match, so this fails closed.
  */
 function assertOrigin(lease, url) {
-  if (!isOriginAllowed(asString(url), lease?.web?.origins)) {
+  // `safeUrl` drops userinfo; `isOriginAllowed` then compares scheme/host/port.
+  if (!isOriginAllowed(safeUrl(url), lease?.web?.origins)) {
     throw new GuiError('ORIGIN_NOT_ALLOWED', 'tab origin is not allowed')
+  }
+}
+
+/** URLs never echo credentials embedded in userinfo. */
+function safeUrl(value) {
+  const text = asString(value)
+  if (!text) return ''
+  try {
+    const url = new URL(text)
+    url.username = ''
+    url.password = ''
+    return url.toString()
+  } catch {
+    return text
   }
 }
 
@@ -245,6 +312,17 @@ function tabIdsOf(...payloads) {
     }
   }
   return { targetId, tabId }
+}
+
+/** A state payload must describe the tab it was asked about, when it names one. */
+function assertStateTarget(state, target) {
+  const ids = tabIdsOf(state)
+  if (ids.targetId && ids.targetId !== String(target.targetId)) {
+    throw new GuiError('TARGET_GONE', 'driver state is for a different target')
+  }
+  if (ids.tabId && ids.tabId !== String(target.tabId)) {
+    throw new GuiError('TARGET_GONE', 'driver state is for a different tab')
+  }
 }
 
 function windowIdOf(...payloads) {
@@ -315,11 +393,11 @@ export async function prepareBrowser({
   }
 
   const profile = { mode: profileMode }
-  if (isMissing(name)) {
-    if (profileMode === 'isolated_named') bad('isolated_named requires a profile name')
-  } else {
-    if (typeof name !== 'string') bad('name must be a string')
-    profile.name = requireText(name, 'name')
+  if (!isMissing(name)) {
+    if (profileMode === 'isolated_new') bad('isolated_new does not accept a profile name')
+    profile.name = requireProfileName(name)
+  } else if (profileMode === 'isolated_named') {
+    bad('isolated_named requires a profile name')
   }
 
   assertWebGrant(lease)
@@ -377,7 +455,7 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
     bad('bindBrowser requires a driver')
   }
   const browserPid = requirePid(pid, 'pid')
-  const window = requireId(windowId, 'windowId')
+  const window = requireWindowId(windowId)
   assertWebGrant(lease)
 
   const prepared = await callBrowser(driver, 'browser_prepare', {
@@ -395,12 +473,15 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
   }, 'WEB_BIND_FAILED')
   const statePayload = payloadOf(state)
 
+  // Never silently follow the driver to a different process than the caller
+  // asked for: a mismatched pid means the bind did not land where expected.
+  const reportedPid = browserPidOf(statePayload, preparedPayload)
+  if (reportedPid && reportedPid !== browserPid) {
+    throw new GuiError('WEB_BIND_FAILED', 'driver bound a different browser process')
+  }
+
   const ids = tabIdsOf(statePayload, preparedPayload)
-  const target = tabTarget(
-    browserPidOf(statePayload, preparedPayload) || browserPid,
-    ids.targetId,
-    ids.tabId,
-  )
+  const target = tabTarget(browserPid, ids.targetId, ids.tabId)
   assertOrigin(lease, urlOf(statePayload))
   return targetResult(target)
 }
@@ -439,9 +520,12 @@ function requireTabTarget(target) {
  *
  * The fresh state's URL is re-checked against the lease, so a page that
  * navigated to another origin cannot be observed through an old binding.
- * `include_screenshot` is sent only when `screenshot === true`; when a media
- * store is supplied the image is saved and returned as `{ path }`, otherwise
- * the bytes are discarded rather than returned inline.
+ *
+ * A requested screenshot is fetched in a second call: first the plain state is
+ * read and its origin checked, then `include_screenshot` is sent. A page that
+ * has moved off the allowlist is therefore never captured. Screenshot bytes
+ * always go through the media store; without one the request is `BAD_ARGS`,
+ * and a driver that returns no bytes is `CAPTURE_INVALID`.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
@@ -461,27 +545,42 @@ export async function browserState({
   if (!driver || typeof driver.call !== 'function') {
     bad('browserState requires a driver')
   }
+  if (screenshot !== undefined && typeof screenshot !== 'boolean') {
+    bad('screenshot must be a boolean')
+  }
   requireTabTarget(target)
   assertWebGrant(lease)
+  if (screenshot === true && (!media || typeof media.saveImage !== 'function')) {
+    bad('browserState with a screenshot requires media.saveImage')
+  }
 
   const args = { target_id: target.targetId, tab_id: target.tabId }
-  if (screenshot === true) args.include_screenshot = true
 
+  // Observe first without pixels, so a disallowed page is never captured.
   const result = await callBrowser(driver, 'get_browser_state', args, 'WEB_NOT_READY')
   const state = payloadOf(result)
+  assertStateTarget(state, target)
   const url = urlOf(state)
   assertOrigin(lease, url)
 
-  const out = { url, title: safeTitle(state.title) }
+  const out = { url: safeUrl(url), title: safeTitle(state.title) }
+  if (screenshot !== true) return out
 
-  if (screenshot === true && media && typeof media.saveImage === 'function') {
-    const buffer = imageBufferOf(result, state)
-    if (buffer) {
-      const saved = await media.saveImage(buffer, { prefix: 'web', ext: 'png' })
-      if (saved && typeof saved.path === 'string' && saved.path) {
-        out.image = { path: saved.path }
-      }
-    }
+  const shotResult = await callBrowser(driver, 'get_browser_state', {
+    ...args,
+    include_screenshot: true,
+  }, 'WEB_NOT_READY')
+  const shotState = payloadOf(shotResult)
+  assertStateTarget(shotState, target)
+  // A screenshot state that omits the URL is covered by the first check.
+  assertOrigin(lease, urlOf(shotState) || url)
+
+  const buffer = imageBufferOf(shotResult, shotState)
+  if (!buffer) throw new GuiError('CAPTURE_INVALID', 'driver returned no screenshot')
+  const saved = await media.saveImage(buffer, { prefix: 'web', ext: 'png' })
+  if (!saved || typeof saved.path !== 'string' || !saved.path) {
+    throw new GuiError('CAPTURE_INVALID', 'media store returned no path')
   }
+  out.image = { path: saved.path }
   return out
 }
