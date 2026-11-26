@@ -17,6 +17,7 @@ const CODE_WINDOW = {
 
 const TARGET = { kind: 'window', pid: 2, windowId: 5 }
 const KEY = 'w:2:5'
+const LEASE_ID = 'lse_claims_test'
 
 function fakeAudit() {
   const entries = []
@@ -31,7 +32,7 @@ function fakeAudit() {
 /** Fresh lease per call so budget state cannot leak between tests. */
 function lease(overrides = {}) {
   return {
-    id: 'lse_claims_test',
+    id: LEASE_ID,
     mode: 'managed',
     apps: { allow: ['Code.exe'], deny: [] },
     detail: {},
@@ -60,6 +61,49 @@ function fakeDriver({ actionThrows } = {}) {
   return driver
 }
 
+/**
+ * Driver whose first action call hangs until `finishFirst()` is called, so a
+ * test can freeze one act call mid-driver. `firstStarted` resolves when that
+ * call has been entered.
+ */
+function gatedDriver() {
+  const calls = []
+  let actionCount = 0
+  let markFirstStarted
+  const firstStarted = new Promise((resolve) => {
+    markFirstStarted = resolve
+  })
+  let resolveFirst
+  const firstAction = new Promise((resolve) => {
+    resolveFirst = resolve
+  })
+
+  const driver = {
+    calls,
+    async call(tool, args = {}) {
+      calls.push({ tool, args })
+      if (tool === 'list_windows') {
+        return { structuredContent: { windows: [CODE_WINDOW] } }
+      }
+      actionCount += 1
+      if (actionCount === 1) {
+        markFirstStarted()
+        return firstAction
+      }
+      return { structuredContent: { ok: true, echoed: tool } }
+    },
+  }
+
+  return {
+    driver,
+    calls,
+    firstStarted,
+    finishFirst(value = { structuredContent: { ok: true } }) {
+      resolveFirst(value)
+    },
+  }
+}
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -70,24 +114,36 @@ test('second lease is busy; exclusive preempts', () => {
   const audit = fakeAudit()
   const c = createClaims({ now: () => 1, audit })
 
-  assert.equal(c.acquire('a', 'w:1:2'), true)
+  const first = c.acquire('a', 'w:1:2')
+  assert.equal(first.leaseId, 'a')
+  assert.equal(first.key, 'w:1:2')
+  assert.ok(Number.isSafeInteger(first.epoch) && first.epoch > 0)
+
   assert.throws(
     () => c.acquire('b', 'w:1:2'),
     (err) => err.code === 'TARGET_BUSY',
   )
   assert.equal(c.owner('w:1:2'), 'a')
 
-  assert.equal(c.acquire('b', 'w:1:2', { exclusive: true }), true)
+  const preempted = c.acquire('b', 'w:1:2', { exclusive: true })
+  assert.ok(preempted.epoch > first.epoch)
   assert.equal(c.owner('w:1:2'), 'b')
   assert.deepEqual(audit.entries, [
     { kind: 'claim', key: 'w:1:2', leaseId: 'a', action: 'acquire' },
-    { kind: 'claim', key: 'w:1:2', leaseId: 'b', action: 'preempt' },
+    { kind: 'claim', key: 'w:1:2', leaseId: 'a', action: 'release' },
+    {
+      kind: 'claim',
+      key: 'w:1:2',
+      leaseId: 'b',
+      previousLeaseId: 'a',
+      action: 'preempt',
+    },
   ])
 })
 
 test('exclusive cannot preempt another exclusive claim', () => {
   const c = createClaims({ now: () => 1 })
-  assert.equal(c.acquire('a', 'w:1:2', { exclusive: true }), true)
+  assert.ok(c.acquire('a', 'w:1:2', { exclusive: true }))
   assert.throws(
     () => c.acquire('b', 'w:1:2', { exclusive: true }),
     (err) => err.code === 'TARGET_BUSY',
@@ -99,9 +155,10 @@ test('same lease re-acquire keeps ownership and may upgrade to exclusive', () =>
   const audit = fakeAudit()
   const c = createClaims({ now: () => 1, audit })
 
-  assert.equal(c.acquire('a', 'w:1:2'), true)
-  assert.equal(c.acquire('a', 'w:1:2'), true)
-  assert.equal(c.acquire('a', 'w:1:2', { exclusive: true }), true)
+  const first = c.acquire('a', 'w:1:2')
+  const second = c.acquire('a', 'w:1:2')
+  assert.equal(first.epoch, second.epoch)
+  assert.ok(c.acquire('a', 'w:1:2', { exclusive: true }))
   assert.equal(c.owner('w:1:2'), 'a')
   assert.equal(audit.entries.length, 1)
 
@@ -116,12 +173,13 @@ test('same-lease acquires are refcounted until the last release', () => {
   const audit = fakeAudit()
   const c = createClaims({ now: () => 1, audit })
 
-  c.acquire('a', 'w:1:2', { exclusive: true })
-  c.acquire('a', 'w:1:2')
+  const first = c.acquire('a', 'w:1:2', { exclusive: true })
+  const second = c.acquire('a', 'w:1:2')
+  assert.equal(first.epoch, second.epoch)
 
   // One in-flight action finishing does not drop the claim while another
   // same-lease action still holds a reference.
-  assert.equal(c.release('a', 'w:1:2'), 1)
+  assert.equal(c.release(first), 1)
   assert.equal(c.owner('w:1:2'), 'a')
   assert.throws(
     () => c.acquire('b', 'w:1:2'),
@@ -133,9 +191,9 @@ test('same-lease acquires are refcounted until the last release', () => {
   )
 
   // The last reference frees the claim; only then can another lease take it.
-  assert.equal(c.release('a', 'w:1:2'), 1)
+  assert.equal(c.release(second), 1)
   assert.equal(c.owner('w:1:2'), null)
-  assert.equal(c.acquire('b', 'w:1:2'), true)
+  assert.ok(c.acquire('b', 'w:1:2'))
 
   // Only the real acquire/release transitions are audited.
   assert.deepEqual(audit.entries, [
@@ -145,15 +203,49 @@ test('same-lease acquires are refcounted until the last release', () => {
   ])
 })
 
+test('stale release after preemption cannot free a newly acquired claim', () => {
+  const c = createClaims({ now: () => 1 })
+
+  // A action1 holds the target.
+  const a1 = c.acquire('a', 'w:1:2')
+  // B preempts it, then finishes and releases.
+  const b = c.acquire('b', 'w:1:2', { exclusive: true })
+  assert.equal(c.release(b), 1)
+  assert.equal(c.owner('w:1:2'), null)
+
+  // A action2 acquires a brand-new claim (new epoch).
+  const a2 = c.acquire('a', 'w:1:2')
+  assert.ok(a2.epoch > a1.epoch)
+
+  // A action1's late finally must be a no-op, not delete A action2's claim.
+  assert.equal(c.release(a1), 0)
+  assert.equal(c.owner('w:1:2'), 'a')
+
+  // And another lease stays busy while A action2 is still driving.
+  assert.throws(
+    () => c.acquire('c', 'w:1:2'),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+
+  // The live token still releases normally.
+  assert.equal(c.release(a2), 1)
+  assert.equal(c.owner('w:1:2'), null)
+  assert.ok(c.acquire('c', 'w:1:2'))
+})
+
 test('releaseAll frees a refcounted claim regardless of its count', () => {
   const c = createClaims({ now: () => 1 })
-  c.acquire('a', 'w:1:2')
+  const first = c.acquire('a', 'w:1:2')
   c.acquire('a', 'w:1:2')
   c.acquire('a', 'w:1:2')
 
   assert.equal(c.releaseAll('a'), 1)
   assert.equal(c.owner('w:1:2'), null)
-  assert.equal(c.acquire('b', 'w:1:2'), true)
+  assert.ok(c.acquire('b', 'w:1:2'))
+
+  // An old token is stale after releaseAll + re-acquire.
+  assert.equal(c.release(first), 0)
+  assert.equal(c.owner('w:1:2'), 'b')
 })
 
 test('owner is null for unknown keys and after release', () => {
@@ -199,18 +291,23 @@ test('release frees only that lease and is idempotent', () => {
   assert.equal(audit.entries.length, audited)
 })
 
-test('release with a key frees only that key', () => {
+test('release by token frees only that acquisition and rejects foreign tokens', () => {
   const c = createClaims({ now: () => 1 })
-  c.acquire('a', 'w:1:1')
-  c.acquire('a', 'w:1:2')
+  const first = c.acquire('a', 'w:1:1')
+  const second = c.acquire('a', 'w:1:2')
 
-  assert.equal(c.release('a', 'w:1:1'), 1)
+  assert.equal(c.release(first), 1)
   assert.equal(c.owner('w:1:1'), null)
   assert.equal(c.owner('w:1:2'), 'a')
 
-  // Another lease can never release this claim, even by naming its key.
-  assert.equal(c.release('b', 'w:1:2'), 0)
+  // Another lease can never release this claim, even with a matching epoch.
+  assert.equal(c.release({ leaseId: 'b', key: second.key, epoch: second.epoch }), 0)
   assert.equal(c.owner('w:1:2'), 'a')
+
+  // The legacy key form still works for administration (but is not
+  // stale-safe because it carries no epoch).
+  assert.equal(c.release('a', 'w:1:2'), 1)
+  assert.equal(c.owner('w:1:2'), null)
 })
 
 test('releaseAll frees every key of one lease only', () => {
@@ -246,6 +343,20 @@ test('claims reject malformed arguments as BAD_ARGS', () => {
   )
   assert.throws(() => c.owner(''), (err) => err.code === 'BAD_ARGS')
   assert.throws(() => c.release(''), (err) => err.code === 'BAD_ARGS')
+
+  // Tokens are validated: missing/blank fields and a bad epoch are rejected.
+  assert.throws(
+    () => c.release({ leaseId: 'a', key: 'w:1:2' }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.throws(
+    () => c.release({ leaseId: 'a', key: '', epoch: 1 }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.throws(
+    () => c.release({ leaseId: 'a', key: 'w:1:2', epoch: 0 }),
+    (err) => err.code === 'BAD_ARGS',
+  )
 })
 
 test('a broken audit sink never breaks claims', () => {
@@ -257,7 +368,7 @@ test('a broken audit sink never breaks claims', () => {
       },
     },
   })
-  assert.equal(c.acquire('a', 'w:1:2'), true)
+  assert.ok(c.acquire('a', 'w:1:2'))
   assert.equal(c.release('a'), 1)
 })
 
@@ -356,8 +467,8 @@ test('act acquires before sending and releases after success', async () => {
 
   const mine = audit.entries.filter((entry) => entry.key === KEY)
   assert.deepEqual(mine, [
-    { kind: 'claim', key: KEY, leaseId: 'lse_claims_test', action: 'acquire' },
-    { kind: 'claim', key: KEY, leaseId: 'lse_claims_test', action: 'release' },
+    { kind: 'claim', key: KEY, leaseId: LEASE_ID, action: 'acquire' },
+    { kind: 'claim', key: KEY, leaseId: LEASE_ID, action: 'release' },
   ])
 })
 
@@ -387,14 +498,64 @@ test('an exclusive lease preempts a non-exclusive claim in act', async () => {
   })
 
   assert.equal(out.delivery, 'background')
+  const preempt = audit.entries.find(
+    (entry) => entry.key === KEY && entry.action === 'preempt',
+  )
+  assert.equal(preempt.leaseId, LEASE_ID)
+  assert.equal(preempt.previousLeaseId, 'other-lease')
+  // The evicted owner's claim also gets a release entry.
   assert.ok(
     audit.entries.some(
       (entry) => entry.key === KEY
-        && entry.leaseId === 'lse_claims_test'
-        && entry.action === 'preempt',
+        && entry.leaseId === 'other-lease'
+        && entry.action === 'release',
     ),
   )
   assert.equal(claims.owner(KEY), null)
+})
+
+test('two same-lease actions keep the claim until both finallys run', async () => {
+  const claims = createClaims({ now: () => 1 })
+  const gate = gatedDriver()
+
+  // action1 parks inside the driver.
+  const first = click({
+    driver: gate.driver,
+    lease: lease(),
+    target: TARGET,
+    ref: 's1:2',
+    claims,
+  })
+  await gate.firstStarted
+  assert.equal(claims.owner(KEY), LEASE_ID)
+
+  // action2 runs to completion while action1 is still in flight.
+  const second = click({
+    driver: gate.driver,
+    lease: lease(),
+    target: TARGET,
+    ref: 's1:2',
+    claims,
+  })
+  await second
+  assert.equal(claims.owner(KEY), LEASE_ID)
+
+  // Another lease must stay busy until action1's finally runs.
+  await assert.rejects(
+    () => click({
+      driver: fakeDriver(),
+      lease: lease({ id: 'lse_other' }),
+      target: TARGET,
+      ref: 's1:2',
+      claims,
+    }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+
+  gate.finishFirst()
+  await first
+  assert.equal(claims.owner(KEY), null)
+  assert.equal(gate.calls.filter((call) => call.tool === 'click').length, 2)
 })
 
 test('act rejects a malformed claims dependency before the driver', async () => {

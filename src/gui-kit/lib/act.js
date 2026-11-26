@@ -344,11 +344,18 @@ async function dispatch({ driver, tool, args }) {
 
 /**
  * Task 9：目标归属。有 `claims` 时先 acquire 目标 key，再执行 `run`
- * （目标解析、闸门、驱动调用），最后在 `finally` 里只释放本租约这一个 key。
+ * （目标解析、闸门、驱动调用），最后在 `finally` 里用 acquire 返回的 token
+ * 释放本次引用。
  *
  * acquire 失败（`TARGET_BUSY`）发生在任何驱动调用之前；exclusive 租约用
- * 抢占语义 acquire。release 用 key 定向释放，不能顺手清掉本租约在其它目标
- * 上的 claim，更不能动别的租约。
+ * 抢占语义 acquire。token 带 epoch，被抢占前的旧 release 不会删除抢占后
+ * 重新 acquire 的新 claim。release 失败不能掩盖动作结果（或驱动错误），
+ * 所以单独包 try/catch。
+ *
+ * 串行化边界：act 只做引用计数，不负责同一租约内部调用的先后顺序。调用方
+ * （Task 10 服务）如果会对同一个目标并发发起输入，必须用
+ * `withTargetLock(targetKey(target), fn)` 包住整段调用；claim 的释放只保证
+ * 归属不提前消失，不保证输入不交错。
  *
  * @template T
  * @param {{ claims?: object, lease: object, target: object }} deps
@@ -362,11 +369,25 @@ async function runAction({ claims, lease, target }, run) {
   }
 
   const key = targetKey(target)
-  claims.acquire(lease.id, key, { exclusive: lease.mode === 'exclusive' })
+  const token = claims.acquire(lease.id, key, { exclusive: lease.mode === 'exclusive' })
+  // `false` is the legacy "busy" signal; createClaims throws instead.
+  if (token === false) {
+    throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
+  }
   try {
     return await run()
   } finally {
-    claims.release(lease.id, key)
+    try {
+      if (token !== null && typeof token === 'object') {
+        claims.release(token)
+      } else {
+        // Legacy claims implementations return true and have no token.
+        claims.release(lease.id, key)
+      }
+    } catch {
+      // A custom release throwing must not mask the action result or a driver
+      // error; the claim then lingers until releaseAll(leaseId).
+    }
   }
 }
 

@@ -12,13 +12,17 @@
  *   - `exclusive` 不能抢占另一个 `exclusive` claim，同样 `TARGET_BUSY`：
  *     两个独占租约互踩只会让两边都不安全；
  *   - 同一租约重复 acquire 保持 owner 不变、可以把自己升级成 exclusive，
- *     并给 (leaseId, key) 的引用计数加一；release 减一，减到零才真正释放。
- *     这样同一租约的并发动作不会因为先完成的那个 release 而提前丢掉归属；
+ *     并给 (leaseId, key) 的引用计数加一。每次 acquire 返回一个
+ *     `{ leaseId, key, epoch }` token；release(token) 只在 token 的 epoch
+ *     与当前记录一致时生效。这样同一租约的并发动作不会因为先完成的那个
+ *     release 而提前丢掉归属，被抢占前的旧 release 也不会误删抢占后重新
+ *     acquire 的新 claim（stale release 是 no-op）；
  *   - release / releaseAll 只释放该租约自己的 claim，重复调用幂等；
  *   - 任何租约都能读 owner，但不能释放别人的 claim。
  *
  * claim 只存在内存里，服务重启即全部消失。审计条目只含
- * `{ kind:'claim', key, leaseId, action }`，不含输入内容；审计写失败不影响
+ * `{ kind:'claim', key, leaseId, action }`（抢占时另有 `previousLeaseId`，
+ * 并为被抢占的 owner 记一条 release），不含输入内容；审计写失败不影响
  * claim 本身。租约撤销/过期时由上层（服务层）调用 releaseAll。
  *
  * `withTargetLock(key, fn)` 与 claim 正交：它按 key 串行化执行，同一 key 的
@@ -47,9 +51,13 @@ function requireText(value, field) {
  *   audit?: { write(entry: object): unknown },
  * }} [options]
  * @returns {{
- *   acquire(leaseId: string, key: string, options?: { exclusive?: boolean }): true,
+ *   acquire(leaseId: string, key: string, options?: { exclusive?: boolean }):
+ *     { leaseId: string, key: string, epoch: number },
  *   owner(key: string): string | null,
- *   release(leaseId: string, key?: string): number,
+ *   release(
+ *     leaseIdOrToken: string | { leaseId: string, key: string, epoch: number },
+ *     keyOrToken?: string | { leaseId: string, key: string, epoch: number },
+ *   ): number,
  *   releaseAll(leaseId: string): number,
  *   list(): Array<{ key: string, leaseId: string, exclusive: boolean, since?: number }>,
  * }}
@@ -60,8 +68,14 @@ export function createClaims({ now = Date.now, audit } = {}) {
     throw new TypeError('claims audit must expose write(entry)')
   }
 
-  /** key -> { leaseId, exclusive, count, since } */
+  /** key -> { leaseId, exclusive, count, epoch, since } */
   const claims = new Map()
+  /**
+   * 每个 claim 记录一个单调递增的 epoch，新建 key 和抢占时都会换新。
+   * token 携带它，用来识别“这个 release 属于哪一次获得”。实例内的 token
+   * 只对颁发它的实例有意义。
+   */
+  let nextEpoch = 1
 
   function currentTime() {
     try {
@@ -85,6 +99,22 @@ export function createClaims({ now = Date.now, audit } = {}) {
     }
   }
 
+  function newEpoch() {
+    const epoch = nextEpoch
+    nextEpoch += 1
+    return epoch
+  }
+
+  /** 每次 acquire 都发一个新 token；同一租约的重复 acquire 共享 epoch。 */
+  function tokenOf(record, key) {
+    return Object.freeze({ leaseId: record.leaseId, key, epoch: record.epoch })
+  }
+
+  /**
+   * 获取目标归属。成功返回 token `{ leaseId, key, epoch }`；目标被别的租约
+   * 占用时**抛 `TARGET_BUSY`**（不会返回 false）。同一租约重复 acquire 增加
+   * 引用计数，epoch 不变；抢占或首次获得会使用新 epoch。
+   */
   function acquire(leaseId, key, options) {
     const id = requireText(leaseId, 'leaseId')
     const targetKey = requireText(key, 'key')
@@ -99,17 +129,26 @@ export function createClaims({ now = Date.now, audit } = {}) {
 
     const existing = claims.get(targetKey)
     if (!existing) {
-      claims.set(targetKey, { leaseId: id, exclusive, count: 1, since: currentTime() })
+      const record = {
+        leaseId: id,
+        exclusive,
+        count: 1,
+        epoch: newEpoch(),
+        since: currentTime(),
+      }
+      claims.set(targetKey, record)
       emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'acquire' })
-      return true
+      return tokenOf(record, targetKey)
     }
 
     // Same lease: keep ownership, add a reference, and an exclusive request
     // upgrades the claim. Only the last release frees it.
+    // Sticky: an upgrade is never downgraded by a later non-exclusive acquire.
+    // act always passes `lease.mode`, so this is not reachable through act.
     if (existing.leaseId === id) {
       existing.count += 1
       if (exclusive) existing.exclusive = true
-      return true
+      return tokenOf(existing, targetKey)
     }
 
     // Another lease owns it. Only a non-exclusive owner can be preempted.
@@ -117,9 +156,26 @@ export function createClaims({ now = Date.now, audit } = {}) {
       throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
     }
 
-    claims.set(targetKey, { leaseId: id, exclusive: true, count: 1, since: currentTime() })
-    emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'preempt' })
-    return true
+    const previousLeaseId = existing.leaseId
+    const record = {
+      leaseId: id,
+      exclusive: true,
+      count: 1,
+      epoch: newEpoch(),
+      since: currentTime(),
+    }
+    claims.set(targetKey, record)
+    // Audit both sides: the evicted owner's claim ended, and the new owner
+    // preempted it. `previousLeaseId` makes the link unambiguous.
+    emit({ kind: 'claim', key: targetKey, leaseId: previousLeaseId, action: 'release' })
+    emit({
+      kind: 'claim',
+      key: targetKey,
+      leaseId: id,
+      previousLeaseId,
+      action: 'preempt',
+    })
+    return tokenOf(record, targetKey)
   }
 
   function owner(key) {
@@ -127,32 +183,82 @@ export function createClaims({ now = Date.now, audit } = {}) {
     return claims.get(targetKey)?.leaseId ?? null
   }
 
-  /**
-   * 释放本租约的 claim。传 `key` 只释放该目标的一个引用（act 每个动作结束
-   * 用这个）：引用计数减到零才真正删除并记审计。不传则释放该租约的全部
-   * claim（等同于 releaseAll）。别的租约的 claim 永远不受影响。
-   *
-   * @returns {number} 实际释放的引用数
-   */
-  function release(leaseId, key) {
-    const id = requireText(leaseId, 'leaseId')
-    if (key === undefined || key === null) return releaseAll(id)
+  /** token 必须是本实例颁发的形状；字段不合法 → BAD_ARGS。 */
+  function readToken(token) {
+    if (!token || typeof token !== 'object' || Array.isArray(token)) {
+      bad('release requires an acquisition token')
+    }
+    const leaseId = requireText(token.leaseId, 'token.leaseId')
+    const key = requireText(token.key, 'token.key')
+    if (!Number.isSafeInteger(token.epoch) || token.epoch < 1) {
+      bad('token.epoch must be a positive integer')
+    }
+    return { leaseId, key, epoch: token.epoch }
+  }
 
-    const targetKey = requireText(key, 'key')
-    const existing = claims.get(targetKey)
-    if (!existing || existing.leaseId !== id) return 0
-
-    if (existing.count > 1) {
-      existing.count -= 1
+  /** 引用计数减一；到零才删除并记审计。返回释放的引用数（0/1）。 */
+  function decrement(targetKey, record, leaseId) {
+    if (record.count > 1) {
+      record.count -= 1
       return 1
     }
-
     claims.delete(targetKey)
-    emit({ kind: 'claim', key: targetKey, leaseId: id, action: 'release' })
+    emit({ kind: 'claim', key: targetKey, leaseId, action: 'release' })
     return 1
   }
 
-  /** 不管引用计数，释放该租约的全部 claim（撤销/过期时用）。 */
+  /**
+   * token 定向释放：只有当前记录仍属于同一租约且 epoch 相同才减引用。
+   * 被抢占前的旧 token（stale）返回 0，不会误删抢占后重新 acquire 的 claim。
+   */
+  function releaseToken(token) {
+    const existing = claims.get(token.key)
+    if (!existing) return 0
+    if (existing.leaseId !== token.leaseId) return 0
+    if (existing.epoch !== token.epoch) return 0
+    return decrement(token.key, existing, token.leaseId)
+  }
+
+  /**
+   * 释放 claim。推荐用 `release(token)`（act 采用）：epoch 不匹配的旧 token
+   * 是 no-op。
+   *
+   * 兼容形式：
+   *   - `release(leaseId)` 释放该租约全部 claim（等同于 releaseAll）；
+   *   - `release(leaseId, key)` 按 key 减当前记录的引用，**不带 epoch、
+   *     不是 stale-safe**，只留给管理/测试使用；
+   *   - `release(leaseId, token)` 在 leaseId 与 token 一致时按 token 处理。
+   *
+   * 返回值约定：`release` 返回本次减少/释放的**引用数**；`releaseAll`
+   * 返回释放的**claim（去重 key）数**。两者对不存在的 claim 都是 0。
+   *
+   * @returns {number}
+   */
+  function release(leaseIdOrToken, keyOrToken) {
+    if (leaseIdOrToken !== null && typeof leaseIdOrToken === 'object') {
+      return releaseToken(readToken(leaseIdOrToken))
+    }
+
+    const id = requireText(leaseIdOrToken, 'leaseId')
+    if (keyOrToken === undefined || keyOrToken === null) return releaseAll(id)
+
+    if (typeof keyOrToken === 'object') {
+      const token = readToken(keyOrToken)
+      if (token.leaseId !== id) return 0
+      return releaseToken(token)
+    }
+
+    // Legacy key-targeted release: no epoch, so not stale-safe.
+    const targetKey = requireText(keyOrToken, 'key')
+    const existing = claims.get(targetKey)
+    if (!existing || existing.leaseId !== id) return 0
+    return decrement(targetKey, existing, id)
+  }
+
+  /**
+   * 不管引用计数，释放该租约的全部 claim（撤销/过期时用）。
+   * @returns {number} 释放的 claim 数
+   */
   function releaseAll(leaseId) {
     const id = requireText(leaseId, 'leaseId')
     let released = 0
