@@ -96,7 +96,7 @@ test('scrubEnv drops credentials and DSH_* but keeps PATH', () => {
   assert.deepEqual(out, { PATH: '/usr/bin', HOME: '/home/test' })
 })
 
-test('DRIVER_TOOLS is the exact 22-tool ceiling', () => {
+test('DRIVER_TOOLS is the exact 24-tool ceiling', () => {
   assert.ok(DRIVER_TOOLS instanceof Set)
   assert.deepEqual([...DRIVER_TOOLS].sort(), [
     'browser_click',
@@ -108,6 +108,7 @@ test('DRIVER_TOOLS is the exact 22-tool ceiling', () => {
     'browser_set_input_files',
     'browser_type',
     'click',
+    'drag',
     'end_session',
     'get_browser_state',
     'get_desktop_state',
@@ -116,12 +117,35 @@ test('DRIVER_TOOLS is the exact 22-tool ceiling', () => {
     'launch_app',
     'list_windows',
     'press_key',
+    'scroll',
     'set_value',
     'set_window_frame',
     'start_session',
     'type_text',
     'verify_state',
   ])
+})
+
+test('every tool sent by act/observe/targets is inside the driver ceiling', () => {
+  // Keep this table in sync with the literal tool names in lib/act.js,
+  // lib/observe.js and lib/targets.js. A missing entry would surface at runtime
+  // as TOOL_NOT_ALLOWED instead of here.
+  const sent = [
+    ['targets.list', 'list_windows'],
+    ['observe.snapshot', 'get_window_state'],
+    ['observe.diff', 'get_window_state'],
+    ['display.snapshot', 'get_desktop_state'],
+    ['act.click', 'click'],
+    ['act.type', 'type_text'],
+    ['act.key', 'press_key'],
+    ['act.scroll', 'scroll'],
+    ['act.drag', 'drag'],
+    ['act.menu', 'invoke_menu'],
+    ['act.set_value', 'set_value'],
+  ]
+  for (const [capability, tool] of sent) {
+    assert.ok(DRIVER_TOOLS.has(tool), `${capability} sends "${tool}", which is outside DRIVER_TOOLS`)
+  }
 })
 
 test('start checks required tools and rejects unknown ones', async () => {

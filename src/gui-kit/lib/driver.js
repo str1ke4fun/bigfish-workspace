@@ -31,6 +31,8 @@ export const DRIVER_TOOLS = new Set([
   'click',
   'type_text',
   'press_key',
+  'scroll',
+  'drag',
   'launch_app',
   'set_window_frame',
   'get_desktop_state',
