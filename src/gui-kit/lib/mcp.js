@@ -13,10 +13,13 @@
  * refused with -32601. The returned promise resolves on EOF.
  */
 
+import { StringDecoder } from 'node:string_decoder'
+
 import { GuiError } from './errors.js'
 
 const PROTOCOL_VERSION = '2025-06-18'
 const SERVER_INFO = Object.freeze({ name: 'gui-kit', version: '0.1.0' })
+const DEFAULT_MAX_LINE_BYTES = 32 * 1024 * 1024
 
 // Every tool description carries the same safety boundary: content read from
 // windows and pages is untrusted data, and the caller acts only for the user.
@@ -156,20 +159,22 @@ function successResult(value) {
   return { content: [{ type: 'text', text }] }
 }
 
-/** Render a coded failure as an MCP tool error (`isError: true`). */
-function failureResult(code, message, retryable = false) {
-  const body = { ok: false, code, message, retryable: Boolean(retryable) }
+/** Render a failure body as an MCP tool error (`isError: true`). */
+function failureResult(body) {
   return { content: [{ type: 'text', text: JSON.stringify(body) }], isError: true }
+}
+
+/** Build a coded failure body, preserving optional structured details. */
+function codedFailure(code, message, retryable = false, details) {
+  const body = { ok: false, code, message, retryable: Boolean(retryable) }
+  if (details && Object.keys(details).length > 0) body.details = details
+  return failureResult(body)
 }
 
 /** A bad/missing discriminator is a caller error, not a transport error. */
 function badArgsResult(tool, discriminator) {
   const allowed = Object.keys(tool.map).join(', ')
-  return failureResult(
-    'BAD_ARGS',
-    `${discriminator} must be one of: ${allowed}`,
-    false,
-  )
+  return codedFailure('BAD_ARGS', `${discriminator} must be one of: ${allowed}`)
 }
 
 /**
@@ -180,7 +185,12 @@ function badArgsResult(tool, discriminator) {
 async function handleToolCall(client, params) {
   const tool = TOOLS_BY_NAME.get(params?.name)
   if (!tool) {
-    return { error: { code: -32601, message: `unknown tool: ${String(params?.name)}` } }
+    return {
+      error: {
+        code: -32601,
+        message: `unknown tool: ${String(params?.name).slice(0, 300)}`,
+      },
+    }
   }
 
   const rawArgs = params?.arguments
@@ -204,10 +214,14 @@ async function handleToolCall(client, params) {
     return { result: successResult(await client.call(capability, args)) }
   } catch (error) {
     if (error instanceof GuiError) {
-      return { result: failureResult(error.code, error.message, error.retryable) }
+      // `toJSON()` keeps structured details (sanitized foreign text, etc.).
+      if (typeof error.toJSON === 'function') return { result: failureResult(error.toJSON()) }
+      return {
+        result: codedFailure(error.code, error.message, error.retryable, error.details),
+      }
     }
     const message = String(error?.message ?? error).slice(0, 300)
-    return { result: failureResult('INTERNAL', message, false) }
+    return { result: codedFailure('INTERNAL', message) }
   }
 }
 
@@ -222,7 +236,13 @@ async function handleToolCall(client, params) {
  * }} options
  * @returns {Promise<void>} resolves when `input` reaches EOF and pending calls settle.
  */
-export async function runMcpServer({ input, output, client, log = () => {} } = {}) {
+export async function runMcpServer({
+  input,
+  output,
+  client,
+  log = () => {},
+  maxLineBytes = DEFAULT_MAX_LINE_BYTES,
+} = {}) {
   if (!client || typeof client.call !== 'function') {
     throw new TypeError('runMcpServer requires a client with call()')
   }
@@ -249,6 +269,8 @@ export async function runMcpServer({ input, output, client, log = () => {} } = {
   }
 
   async function handleMessage(message) {
+    // JSON-RPC batch arrays are intentionally not supported: MCP defines a
+    // one-message-per-line stream, so an array is ignored rather than executed.
     if (!message || typeof message !== 'object' || Array.isArray(message)) return
     if (typeof message.method !== 'string') return
     const hasId = message.id !== undefined && message.id !== null
@@ -258,9 +280,9 @@ export async function runMcpServer({ input, output, client, log = () => {} } = {
       case 'initialize':
         if (hasId) {
           reply(id, {
-            protocolVersion: typeof params?.protocolVersion === 'string'
-              ? params.protocolVersion
-              : PROTOCOL_VERSION,
+            // Always advertise the one version this shell implements; never
+            // claim support for a version the client merely requested.
+            protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
             serverInfo: { ...SERVER_INFO },
           })
@@ -293,9 +315,16 @@ export async function runMcpServer({ input, output, client, log = () => {} } = {
     return tracked
   }
 
+  function protocolError(reason) {
+    return Object.assign(new Error(reason), { code: 'MCP_PROTOCOL' })
+  }
+
   function handleLine(rawLine) {
     const line = rawLine.trim()
     if (!line) return
+    if (line.length > maxLineBytes) {
+      throw protocolError(`MCP line too large (> ${maxLineBytes})`)
+    }
     let message
     try {
       message = JSON.parse(line)
@@ -310,14 +339,21 @@ export async function runMcpServer({ input, output, client, log = () => {} } = {
   if (typeof input === 'string') {
     for (const line of input.split('\n')) handleLine(line)
   } else if (input && typeof input[Symbol.asyncIterator] === 'function') {
+    // Decode bytes incrementally so a multi-byte UTF-8 character split across
+    // two chunks stays intact; `String(chunk)` would emit U+FFFD for each half.
+    const decoder = new StringDecoder('utf8')
     for await (const chunk of input) {
-      buffer += String(chunk)
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
       let index
       while ((index = buffer.indexOf('\n')) >= 0) {
         handleLine(buffer.slice(0, index))
         buffer = buffer.slice(index + 1)
       }
+      if (buffer.length > maxLineBytes) {
+        throw protocolError(`MCP line too large (> ${maxLineBytes})`)
+      }
     }
+    buffer += decoder.end()
     handleLine(buffer)
   } else {
     throw new TypeError('runMcpServer requires an async iterable or string input')

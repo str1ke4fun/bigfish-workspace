@@ -32,7 +32,7 @@ function makeClient(result = { ok: true }) {
 }
 
 /** Feed JSON-RPC lines through the shell and collect parsed responses. */
-async function run(messages, client = makeClient()) {
+async function run(messages, client = makeClient(), options = {}) {
   const input = Readable.from(
     messages.map((m) => (typeof m === 'string' ? `${m}\n` : `${JSON.stringify(m)}\n`)),
   )
@@ -43,7 +43,7 @@ async function run(messages, client = makeClient()) {
       return true
     },
   }
-  await runMcpServer({ input, output, client })
+  await runMcpServer({ input, output, client, ...options })
   const responses = chunks
     .join('')
     .split('\n')
@@ -52,8 +52,8 @@ async function run(messages, client = makeClient()) {
   return { responses, client }
 }
 
-async function runOnce(message, client) {
-  return (await run([message], client)).responses[0]
+async function runOnce(message, client, options) {
+  return (await run([message], client, options)).responses[0]
 }
 
 function callMessage(id, name, args) {
@@ -224,6 +224,99 @@ test('initialize, ping, notifications and unknown methods follow JSON-RPC', asyn
   assert.equal(byId.get(1).result.serverInfo.name, 'gui-kit')
   assert.deepEqual(byId.get(2).result, {})
   assert.equal(byId.get(3).error.code, -32601)
+})
+
+test('initialize always advertises the implemented protocol version', async () => {
+  for (const requested of ['2024-11-05', '2025-06-18', undefined]) {
+    const out = await runOnce({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'initialize',
+      params: requested ? { protocolVersion: requested } : {},
+    })
+
+    assert.equal(out.result.protocolVersion, '2025-06-18', String(requested))
+  }
+})
+
+test('decodes multi-byte UTF-8 split across Buffer chunks', async () => {
+  const client = makeClient({ ok: true })
+  const line = Buffer.from(
+    `${JSON.stringify(callMessage(11, 'gui_act', { action: 'type', text: '中文输入' }))}\n`,
+    'utf8',
+  )
+  const marker = Buffer.from('中', 'utf8')
+  const at = line.indexOf(marker)
+  assert.ok(at > 0)
+  // Split inside the three-byte `中` sequence.
+  const chunks = [line.subarray(0, at + 1), line.subarray(at + 1)]
+
+  const output = {
+    chunks: [],
+    write(chunk) {
+      this.chunks.push(String(chunk))
+      return true
+    },
+  }
+  await runMcpServer({ input: Readable.from(chunks), output, client })
+
+  assert.equal(client.lastCall, 'act.type')
+  assert.equal(client.lastArgs.text, '中文输入')
+  const responses = output.chunks.join('').trim().split('\n').map((text) => JSON.parse(text))
+  assert.equal(responses.length, 1)
+  assert.equal(responses[0].result.isError, undefined)
+})
+
+test('a non-GuiError client failure becomes INTERNAL', async () => {
+  const client = makeClient()
+  client.call = async () => {
+    throw new Error('boom')
+  }
+
+  const out = await runOnce(callMessage(12, 'gui_targets', {}), client)
+
+  assert.equal(out.result.isError, true)
+  const body = JSON.parse(out.result.content[0].text)
+  assert.equal(body.code, 'INTERNAL')
+  assert.equal(body.message, 'boom')
+})
+
+test('GuiError details survive the MCP error result', async () => {
+  const client = makeClient()
+  client.call = async () => {
+    throw new GuiError('DETAIL_NONE', 'redacted', { details: { reason: 'detail=none' } })
+  }
+
+  const out = await runOnce(callMessage(13, 'gui_targets', {}), client)
+
+  assert.equal(out.result.isError, true)
+  assert.deepEqual(JSON.parse(out.result.content[0].text).details, { reason: 'detail=none' })
+})
+
+test('tools/list and tools/call notifications are ignored', async () => {
+  const client = makeClient()
+
+  const { responses } = await run([
+    { jsonrpc: '2.0', method: 'tools/list' },
+    { jsonrpc: '2.0', method: 'tools/call', params: { name: 'gui_targets', arguments: {} } },
+  ], client)
+
+  assert.equal(responses.length, 0)
+  assert.equal(client.calls.length, 0)
+})
+
+test('maxLineBytes rejects an unterminated oversized line', async () => {
+  const output = { write() { return true } }
+
+  await assert.rejects(
+    () => runMcpServer({
+      input: Readable.from([Buffer.from('x'.repeat(50))]),
+      output,
+      client: makeClient(),
+      maxLineBytes: 16,
+    }),
+    (error) => error.code === 'MCP_PROTOCOL',
+  )
 })
 
 test('malformed JSON lines are skipped while later requests are still served', async () => {
