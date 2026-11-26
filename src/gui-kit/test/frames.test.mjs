@@ -114,6 +114,40 @@ function fakeTimers() {
   }
 }
 
+/**
+ * Driver whose `get_window_state` stays pending until the test releases it.
+ * Used to model a driver slower than the frame interval.
+ */
+function gatedDriver() {
+  const calls = []
+  const gates = []
+  return {
+    calls,
+    gates,
+    captureCalls() {
+      return calls.filter((entry) => entry.tool === 'get_window_state').length
+    },
+    async call(tool, args = {}) {
+      calls.push({ tool, args })
+      if (tool === 'list_windows') return { structuredContent: { windows: [CODE_WINDOW] } }
+      if (tool !== 'get_window_state') throw new Error(`unexpected tool: ${tool}`)
+      return new Promise((resolve) => {
+        gates.push({
+          release: () => resolve({
+            content: [{ type: 'image', data: pngFixture().toString('base64') }],
+            structuredContent: {},
+          }),
+        })
+      })
+    },
+  }
+}
+
+/** Let queued microtasks/timers settle without relying on a frame tick. */
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
 function makeFrames({ driver = fakeDriver(), media = fakeMedia(), timers = fakeTimers(), now } = {}) {
   const frames = createFrames({
     driver,
@@ -334,31 +368,41 @@ test('unknown streams are WATCH_NOT_FOUND and never captured', async () => {
 })
 
 test('stop clears the interval, forgets the stream and is idempotent', async () => {
-  const { frames, timers } = makeFrames()
+  const { frames, driver, timers } = makeFrames()
   const { framesId } = frames.start({ target: TARGET })
   assert.equal(timers.size, 1)
+  // Hold the real callback: after stop, a stale timer firing it must be a no-op.
+  const stale = [...timers.intervals.values()][0].fn
 
   assert.deepEqual(frames.stop(framesId), { ok: true, stopped: true })
   assert.equal(timers.size, 0)
   assert.deepEqual(frames.stop(framesId), { ok: true, stopped: false })
+  // Unknown/foreign ids share the same idempotent no-op (no existence probe).
+  assert.deepEqual(frames.stop('fr_never_existed'), { ok: true, stopped: false })
   await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'WATCH_NOT_FOUND')
 
-  // A stopped timer cannot capture when a stale interval somehow fires.
-  timers.tick()
+  stale()
+  await flush()
+  assert.equal(driver.calls.filter((entry) => entry.tool === 'get_window_state').length, 0)
   assert.equal(streamView(frames, framesId), undefined)
 })
 
 test('dispose stops every stream', async () => {
-  const { frames, timers } = makeFrames()
+  const { frames, driver, timers } = makeFrames()
   const a = frames.start({ target: TARGET })
   const b = frames.start({ target: TARGET })
   assert.equal(timers.size, 2)
+  const stale = [...timers.intervals.values()].map((timer) => timer.fn)
 
   frames.dispose()
   assert.equal(timers.size, 0)
   for (const { framesId } of [a, b]) {
     await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'WATCH_NOT_FOUND')
   }
+
+  for (const fire of stale) fire()
+  await flush()
+  assert.equal(driver.calls.filter((entry) => entry.tool === 'get_window_state').length, 0)
 })
 
 test('streams are independent', async () => {
@@ -378,6 +422,90 @@ test('streams are independent', async () => {
   )
   assert.equal((await frames.next({ framesId: b.framesId })).seq, 2)
   frames.dispose()
+})
+
+test('a slow capture keeps at most one queued tick, never a backlog', async () => {
+  const driver = gatedDriver()
+  const { frames, timers } = makeFrames({ driver })
+  const { framesId } = frames.start({ target: TARGET, fps: 2 })
+
+  // Five ticks while the first capture hangs: exactly one capture starts and
+  // one follow-up tick is remembered; the rest are dropped.
+  for (let index = 0; index < 5; index += 1) timers.tick()
+  assert.equal(driver.captureCalls(), 1)
+  let view = streamView(frames, framesId)
+  assert.equal(view.pending, true)
+  assert.equal(view.inFlight, true)
+  assert.equal(view.queued, true)
+
+  driver.gates[0].release()
+  await flush()
+  // The single queued tick starts after the in-flight run settles.
+  assert.equal(driver.captureCalls(), 2)
+  view = streamView(frames, framesId)
+  assert.equal(view.inFlight, true)
+  assert.equal(view.queued, false)
+  assert.equal(view.seq, 1)
+
+  driver.gates[1].release()
+  const frame = await frames.next({ framesId })
+  assert.equal(frame.seq, 2)
+  view = streamView(frames, framesId)
+  assert.equal(view.pending, false)
+  assert.equal(view.inFlight, false)
+  assert.equal(view.queued, false)
+  frames.stop(framesId)
+})
+
+test('a foreign lease cannot read or stop a stream', async () => {
+  const { frames, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET, leaseId: 'lse_owner' })
+
+  await assert.rejects(
+    () => frames.next({ framesId, leaseId: 'lse_other' }),
+    (e) => e.code === 'WATCH_NOT_FOUND',
+  )
+  assert.deepEqual(frames.stop(framesId, 'lse_other'), { ok: true, stopped: false })
+  // Object form is equally scoped.
+  assert.deepEqual(
+    frames.stop({ framesId, leaseId: 'lse_other' }),
+    { ok: true, stopped: false },
+  )
+  assert.equal(timers.size, 1)
+  assert.ok(streamView(frames, framesId))
+
+  timers.tick()
+  assert.equal((await frames.next({ framesId, leaseId: 'lse_owner' })).seq, 1)
+  assert.deepEqual(frames.stop(framesId, 'lse_owner'), { ok: true, stopped: true })
+  assert.equal(timers.size, 0)
+})
+
+test('a stop while next waits on a capture rejects WATCH_NOT_FOUND', async () => {
+  const driver = gatedDriver()
+  const { frames, timers } = makeFrames({ driver })
+  const { framesId } = frames.start({ target: TARGET })
+  timers.tick()
+
+  const pendingNext = frames.next({ framesId })
+  frames.stop(framesId)
+  driver.gates[0].release()
+  await assert.rejects(() => pendingNext, (e) => e.code === 'WATCH_NOT_FOUND')
+  assert.equal(driver.captureCalls(), 1)
+  assert.equal(streamView(frames, framesId), undefined)
+})
+
+test('lastError is truncated so diagnostics stay content-free', async () => {
+  const driver = fakeDriver({ captures: [new Error('x'.repeat(1000)), pngFixture()] })
+  const { frames, timers } = makeFrames({ driver })
+  const { framesId } = frames.start({ target: TARGET })
+
+  timers.tick()
+  await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'NO_NEW_FRAME')
+  const failure = streamView(frames, framesId).lastError
+  assert.equal(failure.code, 'CAPTURE_INVALID')
+  assert.ok(failure.message.length <= 200, `message length ${failure.message.length}`)
+  assert.ok(failure.message.startsWith('frame capture failed:'))
+  frames.stop(framesId)
 })
 
 test('start records the owning lease and stopAllForLease is scoped', async () => {
@@ -461,5 +589,13 @@ test('capabilities register frames and check the lease before starting', async (
   // The allowed path starts a real (but immediately cleared) timer.
   const { framesId } = await map.get('frames.start')({ target: TARGET }, MANAGED_LEASE)
   assert.equal(typeof framesId, 'string')
-  assert.deepEqual(await map.get('frames.stop')({ framesId }), { ok: true, stopped: true })
+  assert.deepEqual(
+    await map.get('frames.stop')({ framesId }, MANAGED_LEASE),
+    { ok: true, stopped: true },
+  )
+  // A different lease cannot stop it: same no-op as an unknown id.
+  assert.deepEqual(
+    await map.get('frames.stop')({ framesId: 'fr_other' }, MANAGED_LEASE),
+    { ok: true, stopped: false },
+  )
 })

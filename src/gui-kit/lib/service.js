@@ -35,6 +35,10 @@ import { releaseOwned, takeRecordingOwner } from './workspace.js'
 
 const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
 
+/** Frame media accumulates on disk; sweep once an hour unless configured. */
+const DEFAULT_MEDIA_SWEEP_MS = 3_600_000
+const DEFAULT_RETENTION_HOURS = 24
+
 function messageOf(error) {
   return String(error?.message ?? error).slice(0, 200)
 }
@@ -66,11 +70,17 @@ function targetSummary(target) {
  *   now?: () => number,
  *   driverFactory?: (options: { exe: string, onExit?: Function }) => object,
  *   framesFactory?: (options: { driver: object, media: object, now: () => number }) => object,
+ *   setInterval?: (fn: () => void, ms: number) => unknown,
+ *   clearInterval?: (id: unknown) => void,
+ *   mediaSweepIntervalMs?: number,
  *   log?: (message: string) => void,
  * }} [options]
  *   `driverFactory` defaults to `createDriver` and receives `{ exe, onExit }`.
  *   `framesFactory` defaults to `createFrames`; the service keeps the instance
  *   so lease end can stop its streams and driver teardown can dispose it.
+ *   The media sweep runs on `start()` and every `mediaSweepIntervalMs`
+ *   (default one hour) using `config.media.retentionHours`; its timer is
+ *   unref'd and cleared on dispose. Injected timers keep tests deterministic.
  * @returns {{
  *   start(): Promise<object>,
  *   call(name: string, args: object, secret: string): Promise<unknown>,
@@ -90,11 +100,17 @@ export function createService({
   now = Date.now,
   driverFactory = createDriver,
   framesFactory = createFrames,
+  setInterval: setIntervalFn,
+  clearInterval: clearIntervalFn,
+  mediaSweepIntervalMs = DEFAULT_MEDIA_SWEEP_MS,
   log = () => {},
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('service now must be a function')
   if (typeof driverFactory !== 'function') throw new TypeError('driverFactory must be a function')
   if (typeof framesFactory !== 'function') throw new TypeError('framesFactory must be a function')
+  if (!Number.isFinite(mediaSweepIntervalMs) || mediaSweepIntervalMs <= 0) {
+    throw new TypeError('mediaSweepIntervalMs must be a positive number')
+  }
   if (typeof log !== 'function') throw new TypeError('service log must be a function')
 
   const settings = config === undefined ? loadConfig(root) : cloneConfig(config)
@@ -112,10 +128,13 @@ export function createService({
   })
   const claims = createClaims({ now, audit })
   const media = createMedia({ root: paths.mediaDir, now })
+  const startTimer = typeof setIntervalFn === 'function' ? setIntervalFn : globalThis.setInterval
+  const stopTimer = typeof clearIntervalFn === 'function' ? clearIntervalFn : globalThis.clearInterval
 
   let driver = null
   let capabilities = null
   let frames = null
+  let sweepTimer = null
   let starting = null
   let driverExe = resolveDriverExe({ config: settings })
   let boundPort = null
@@ -160,6 +179,45 @@ export function createService({
       current.dispose?.()
     } catch {
       // Disposal is best effort; the driver is being torn down anyway.
+    }
+  }
+
+  /** Configured disk retention, falling back to the built-in default. */
+  function retentionHours() {
+    const value = settings.media?.retentionHours
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? value
+      : DEFAULT_RETENTION_HOURS
+  }
+
+  /** Sweep old frame images; the ring buffer bounds metadata, not disk. */
+  function sweepMedia() {
+    try {
+      const pending = media.sweep(retentionHours())
+      if (pending && typeof pending.catch === 'function') {
+        pending.catch((error) => log(`[media] retention sweep failed: ${messageOf(error)}`))
+      }
+    } catch (error) {
+      log(`[media] retention sweep failed: ${messageOf(error)}`)
+    }
+  }
+
+  /** Sweep once at start, then hourly on an unref'd timer. */
+  function startMediaSweep() {
+    if (sweepTimer !== null) return
+    sweepMedia()
+    sweepTimer = startTimer(sweepMedia, mediaSweepIntervalMs)
+    if (sweepTimer && typeof sweepTimer.unref === 'function') sweepTimer.unref()
+  }
+
+  function stopMediaSweep() {
+    if (sweepTimer === null) return
+    const timer = sweepTimer
+    sweepTimer = null
+    try {
+      stopTimer(timer)
+    } catch {
+      // Timer teardown is best effort.
     }
   }
 
@@ -585,6 +643,7 @@ export function createService({
   /** Start the service handle. The driver itself starts on the first lease. */
   async function start() {
     if (disposed) throw new GuiError('DRIVER_EXIT', 'service is disposed')
+    startMediaSweep()
     return status()
   }
 
@@ -608,6 +667,7 @@ export function createService({
   function dispose() {
     if (disposed) return
     disposed = true
+    stopMediaSweep()
     const current = driver
     // Stop recordings while the driver connection is still alive. The calls are
     // fire-and-forget; connection teardown also stops recording.

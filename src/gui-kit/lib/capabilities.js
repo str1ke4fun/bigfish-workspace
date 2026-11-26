@@ -398,12 +398,15 @@ export function createCapabilities({
     })
   })
 
-  map.set('frames.next', async (args = {}) => frameStreams.next({
+  // Reads and stops are scoped to the calling lease, so a foreign frames id is
+  // reported exactly like a missing one.
+  map.set('frames.next', async (args = {}, lease) => frameStreams.next({
     framesId: args.framesId,
     sinceSeq: args.sinceSeq,
+    leaseId: lease?.id,
   }))
 
-  map.set('frames.stop', async (args = {}) => frameStreams.stop(args.framesId))
+  map.set('frames.stop', async (args = {}, lease) => frameStreams.stop(args.framesId, lease?.id))
 
   map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,

@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -87,6 +96,15 @@ function tempRoot(t) {
 
 function tick() {
   return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+/** Poll until `predicate()` is truthy (bounded, for async fs work). */
+async function until(predicate, timeoutMs = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('condition timed out')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
 }
 
 function fakeDriver({
@@ -802,6 +820,44 @@ test('setDriver and service dispose clear frame streams', async (t) => {
   assert.equal(holder.frames.list().length, 0)
   assert.equal(svc.status().frames, 0)
   timers.tick()
+})
+
+test('media retention sweeps on start and on the sweep timer, then stops', async (t) => {
+  const root = tempRoot(t)
+  const timers = frameTimers()
+  const svc = createService({
+    root,
+    config: { port: 0, media: { retentionHours: 24 } },
+    driverFactory: () => fakeDriver(),
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    mediaSweepIntervalMs: 60_000,
+  })
+  t.after(() => svc.dispose())
+
+  const mediaDir = createPaths(root).mediaDir
+  mkdirSync(mediaDir, { recursive: true })
+  const oldPath = join(mediaDir, 'old.png')
+  const currentPath = join(mediaDir, 'current.png')
+  writeFileSync(oldPath, 'old')
+  writeFileSync(currentPath, 'current')
+  const twoDaysAgo = (Date.now() - 48 * 3600_000) / 1000
+  utimesSync(oldPath, twoDaysAgo, twoDaysAgo)
+
+  await svc.start()
+  assert.equal(timers.size, 1, 'start schedules one sweep timer')
+  await until(() => !existsSync(oldPath))
+  assert.equal(existsSync(currentPath), true, 'fresh media is kept')
+
+  // The low-frequency timer sweeps again.
+  const stalePath = join(mediaDir, 'stale.png')
+  writeFileSync(stalePath, 'stale')
+  utimesSync(stalePath, twoDaysAgo, twoDaysAgo)
+  timers.tick()
+  await until(() => !existsSync(stalePath))
+
+  svc.dispose()
+  assert.equal(timers.size, 0, 'dispose clears the sweep timer')
 })
 
 test('every call writes one content-free audit entry', async (t) => {

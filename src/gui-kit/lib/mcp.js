@@ -112,7 +112,7 @@ const TOOLS = [
   },
   {
     name: 'gui_frames',
-    description: `Stream frames from a target: start, next, or stop. ${DATA_BOUNDARY}`,
+    description: `Stream frames from a target: start, next, or stop. Stop forgets the stream and is idempotent. ${DATA_BOUNDARY}`,
     discriminator: 'action',
     map: {
       start: 'frames.start',

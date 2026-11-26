@@ -144,12 +144,25 @@ function captureFailure(result) {
 
 /** A thrown value never escapes the interval; normalize it to a coded error. */
 function toCaptureError(error) {
-  if (error instanceof GuiError) return error
+  // Clone a coded error before truncating its message: the original may be
+  // shared with the driver promise and must not be mutated.
+  if (error instanceof GuiError) {
+    return new GuiError(error.code, error.message, {
+      retryable: error.retryable,
+      cause: error.cause,
+    })
+  }
   return new GuiError(
     'CAPTURE_INVALID',
     `frame capture failed: ${String(error?.message ?? error)}`,
     { cause: error },
   )
+}
+
+/** Keep a stored diagnostic short; driver text can be arbitrarily long. */
+function truncateMessage(value, limit = 200) {
+  const text = String(value ?? '')
+  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text
 }
 
 function frameCopy(frame) {
@@ -158,6 +171,16 @@ function frameCopy(frame) {
 
 function framesIdOf(value) {
   return value && typeof value === 'object' ? value.framesId : value
+}
+
+/** Normalize a lease identity: absent/empty becomes null. */
+function ownerOf(value) {
+  return value === undefined || value === null ? null : String(value)
+}
+
+/** Is this stream visible to the caller's lease? Null owners stay local. */
+function ownedBy(stream, leaseId) {
+  return stream.leaseId === ownerOf(leaseId)
 }
 
 /**
@@ -173,8 +196,9 @@ function framesIdOf(value) {
  * @returns {{
  *   start(options: { target: object, fps?: 1|2, maxDimension?: number,
  *     leaseId?: string }): { framesId: string },
- *   next(options: { framesId: string, sinceSeq?: number }): Promise<object>,
- *   stop(framesId: string | { framesId: string }): { ok: true, stopped: boolean },
+ *   next(options: { framesId: string, sinceSeq?: number, leaseId?: string }): Promise<object>,
+ *   stop(framesId: string | { framesId: string, leaseId?: string }, leaseId?: string):
+ *     { ok: true, stopped: boolean },
  *   stopAllForLease(leaseId: string): { ok: true, stopped: number },
  *   list(): object[],
  *   dispose(): void,
@@ -232,15 +256,41 @@ export function createFrames({
       }
       stream.lastError = null
     } catch (error) {
-      stream.lastError = toCaptureError(error)
+      const failure = toCaptureError(error)
+      failure.message = truncateMessage(failure.message)
+      stream.lastError = failure
     }
   }
 
-  /** Queue one capture behind any in-flight capture for the same stream. */
+  /** Run one capture and settle the in-flight flag when it finishes. */
+  function startCapture(stream) {
+    if (stream.stopped) return
+    stream.inFlight = true
+    stream.pending = captureOnce(stream).finally(() => {
+      stream.inFlight = false
+      stream.pending = null
+      if (stream.queued && !stream.stopped) {
+        stream.queued = false
+        startCapture(stream)
+      } else {
+        stream.queued = false
+      }
+    })
+  }
+
+  /**
+   * Tick handler. A capture slower than the interval must not build a backlog:
+   * while one is in flight at most a single follow-up tick is remembered and
+   * every further tick is dropped. `next` waits only for the in-flight (or the
+   * already-running follow-up) capture, never for an unbounded queue.
+   */
   function schedule(stream) {
     if (stream.stopped) return
-    const run = () => captureOnce(stream)
-    stream.pending = (stream.pending ?? Promise.resolve()).then(run, run)
+    if (stream.inFlight) {
+      stream.queued = true
+      return
+    }
+    startCapture(stream)
   }
 
   function stopStream(stream) {
@@ -272,13 +322,15 @@ export function createFrames({
     const stream = {
       id: framesId,
       target: { kind: 'window', pid: target.pid, windowId: target.windowId },
-      leaseId: leaseId === undefined || leaseId === null ? null : String(leaseId),
+      leaseId: ownerOf(leaseId),
       fps: intervalFps,
       maxDimension: limit,
       seq: 0,
       frames: [],
       lastError: null,
       pending: null,
+      inFlight: false,
+      queued: false,
       stopped: false,
       timer: null,
     }
@@ -290,13 +342,23 @@ export function createFrames({
     return { framesId }
   }
 
-  async function next({ framesId, sinceSeq } = {}) {
+  async function next({ framesId, sinceSeq, leaseId } = {}) {
     const stream = streams.get(framesId)
-    if (!stream) throw new GuiError('WATCH_NOT_FOUND', 'no such frame stream')
+    // A stream owned by another lease is indistinguishable from a missing one:
+    // never disclose that the id exists.
+    if (!stream || !ownedBy(stream, leaseId)) {
+      throw new GuiError('WATCH_NOT_FOUND', 'no such frame stream')
+    }
 
     // Deterministic with injected timers and correct with real ones: answer
-    // only after the captures already queued for this stream have settled.
+    // only after the capture already in flight for this stream has settled.
     if (stream.pending) await stream.pending
+
+    // `stop` (or `stopAllForLease`) may have run during the await; the caller
+    // must not read frames from a forgotten stream.
+    if (streams.get(framesId) !== stream) {
+      throw new GuiError('WATCH_NOT_FOUND', 'no such frame stream')
+    }
 
     const frames = stream.frames
     if (sinceSeq === undefined || sinceSeq === null) {
@@ -314,10 +376,18 @@ export function createFrames({
     throw new GuiError('NO_NEW_FRAME', 'no frame newer than sinceSeq')
   }
 
-  function stop(value) {
+  /**
+   * Stop one stream. Idempotent and ownership-scoped: an unknown id, a foreign
+   * lease's id and a repeated stop are all the same `{ ok:true, stopped:false }`
+   * no-op, so a caller cannot probe which streams exist.
+   */
+  function stop(value, leaseId) {
     const framesId = framesIdOf(value)
+    const caller = value && typeof value === 'object' && 'leaseId' in value
+      ? value.leaseId
+      : leaseId
     const stream = streams.get(framesId)
-    if (!stream) return { ok: true, stopped: false }
+    if (!stream || !ownedBy(stream, caller)) return { ok: true, stopped: false }
     stopStream(stream)
     streams.delete(framesId)
     return { ok: true, stopped: true }
@@ -361,7 +431,9 @@ export function createFrames({
       buffered: stream.frames.length,
       oldestSeq: stream.frames.length > 0 ? stream.frames[0].seq : null,
       latestSeq: stream.frames.length > 0 ? stream.frames[stream.frames.length - 1].seq : null,
-      pending: Boolean(stream.pending),
+      pending: Boolean(stream.inFlight || stream.queued),
+      inFlight: Boolean(stream.inFlight),
+      queued: Boolean(stream.queued),
       lastError: stream.lastError
         ? { code: stream.lastError.code ?? 'CAPTURE_INVALID', message: stream.lastError.message }
         : null,
