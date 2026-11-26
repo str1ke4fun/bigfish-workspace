@@ -19,6 +19,7 @@ import {
   sessionStart,
   takeRecordingOwner,
 } from '../lib/workspace.js'
+import { webSnapshot } from '../lib/web.js'
 
 const ALLOWED = 'https://app.example.com/dashboard'
 const NOTEPAD_AUMID = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
@@ -107,10 +108,12 @@ function fakeDriver({
   setFrame = null,
   prepare = PREPARE,
   state = BROWSER_STATE,
+  stateAfterFrame = null,
 } = {}) {
   const calls = []
   let listIndex = 0
   let launched = false
+  let framed = false
   const driver = {
     calls,
     async call(tool, args = {}) {
@@ -143,6 +146,7 @@ function fakeDriver({
             },
           }
         case 'set_window_frame':
+          framed = true
           if (setFrame) return clone(setFrame)
           return { structuredContent: { ok: true, ...clone(args) } }
         case 'bring_to_front':
@@ -156,7 +160,7 @@ function fakeDriver({
         case 'browser_prepare':
           return clone(prepare)
         case 'get_browser_state':
-          return clone(state)
+          return clone(framed && stateAfterFrame !== null ? stateAfterFrame : state)
         case 'start_session':
         case 'end_session':
         case 'start_recording':
@@ -756,6 +760,50 @@ test('openBrowser composes prepareBrowser and place on the chosen display', asyn
     closed: false,
     limited: 'tab_close_unavailable',
   })
+})
+
+test('openBrowser re-binds after placement remints CDP ids and replaces the registry entry', async () => {
+  const reminted = {
+    structuredContent: {
+      ...BROWSER_STATE.structuredContent,
+      target_id: 'T-2',
+      tab_id: 'tab-10',
+    },
+  }
+  const driver = fakeDriver({
+    windows: [BROWSER_WIN],
+    state: BROWSER_STATE,
+    stateAfterFrame: reminted,
+  })
+  const lease = wsLease()
+
+  const out = await openBrowser({
+    driver,
+    lease,
+    mode: 'isolated_named',
+    name: 'saas',
+    display: 'primary',
+  })
+
+  assert.equal(out.targetId, 'T-2')
+  assert.equal(out.tabId, 'tab-10')
+  assert.equal(targetKey(out.target), 't:T-2:tab-10')
+  assert.equal(out.placed, true)
+
+  // Ownership moved from the stale target to the fresh one.
+  const stale = { kind: 'tab', browserPid: 4242, targetId: 'T-1', tabId: 'tab-9' }
+  assert.equal(ownsTarget(lease.id, stale), false)
+  assert.equal(ownsTarget(lease.id, out.target), true)
+
+  // The registry holds the fresh key; a snapshot through the returned target
+  // resolves policy (the stale key would be WEB_NOT_READY).
+  const snap = await webSnapshot({ driver, lease, target: out.target, detail: 'structure' })
+  assert.equal(snap.target.targetId, 'T-2')
+  assert.equal(snap.target.tabId, 'tab-10')
+  await assert.rejects(
+    () => webSnapshot({ driver, lease, target: stale, detail: 'structure' }),
+    (err) => err.code === 'WEB_NOT_READY',
+  )
 })
 
 test('openBrowser without a display prepares the tab but does not move the window', async () => {

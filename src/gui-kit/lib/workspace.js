@@ -45,7 +45,7 @@ import { isAbsolute } from 'node:path'
 import { CODES, GuiError } from './errors.js'
 import { isAppAllowed } from './policy.js'
 import { findWindowTarget, normalizeWindow, targetKey } from './targets.js'
-import { prepareBrowser } from './web.js'
+import { forgetWebTarget, prepareBrowser, rebindBrowser } from './web.js'
 
 /** `C:\...` / `C:/...`: absolute from the driver's Windows perspective. */
 const WINDOWS_DRIVE_RE = /^([A-Za-z]):[\\/](.*)$/
@@ -690,6 +690,11 @@ export async function launch({
  * are absolute desktop coordinates when given. Only `primary` is known until
  * display enumeration exists.
  *
+ * A tab target is rejected (`CAPTURE_INVALID`): placement takes a window.
+ * Moving a browser window can remint its CDP target/tab ids, so callers that
+ * place one should re-bind (`workspace.browser` does this internally and
+ * returns the fresh target); tabs from before the placement must not be reused.
+ *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} options.lease Verified lease (pass directly; never clone).
@@ -824,7 +829,7 @@ export async function openBrowser({ driver, lease, mode, name, display } = {}) {
   const added = []
 
   try {
-    const prepared = await prepareBrowser({
+    let prepared = await prepareBrowser({
       driver,
       lease,
       mode,
@@ -855,6 +860,32 @@ export async function openBrowser({ driver, lease, mode, name, display } = {}) {
         height: window.bounds.height,
       })
       placed = true
+    }
+
+    if (placed) {
+      // `set_window_frame` on a browser window can remint the CDP target/tab
+      // ids. Re-bind so callers never receive the pre-placement target.
+      const oldKey = targetKey(prepared.target)
+      try {
+        const fresh = await rebindBrowser({
+          driver,
+          lease,
+          pid: prepared.browserPid,
+          windowId: window.windowId,
+        })
+        if (targetKey(fresh.target) !== oldKey) {
+          forgetWebTarget(lease, prepared.target)
+          forgetOwnedKey(lease.id, oldKey)
+          const tracked = added.indexOf(oldKey)
+          if (tracked >= 0) added.splice(tracked, 1)
+          trackNewOwned(lease, fresh.target, added)
+        }
+        prepared = { ...prepared, ...fresh, target: fresh.target }
+      } catch (error) {
+        // The old ids may already be dead; never leave them registered.
+        forgetWebTarget(lease, prepared.target)
+        throw error
+      }
     }
 
     const out = { ok: true, ...prepared, placed }

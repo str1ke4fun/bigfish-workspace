@@ -110,6 +110,22 @@ export function forgetWebTargetsForLease(leaseId) {
   }
 }
 
+/**
+ * Remove one tab registration owned by this lease. Used when placement or a
+ * fresh bind mints new CDP ids: the old key must not linger next to the new one.
+ */
+export function forgetWebTarget(lease, target) {
+  let key
+  try {
+    key = targetKey(target)
+  } catch {
+    return
+  }
+  const entry = knownTargets.get(key)
+  const owner = typeof lease?.id === 'string' ? lease.id : ''
+  if (entry && owner && entry.leaseId === owner) knownTargets.delete(key)
+}
+
 /** Test/diagnostics helper: clear the whole tab registry. */
 export function clearWebTargets() {
   knownTargets.clear()
@@ -737,6 +753,47 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
     browserPidOf(statePayload, preparedPayload) || browserPid,
     statePayload,
   )
+  const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
+  rememberWebTarget(lease, target, app, titleOf(statePayload))
+  return targetResult(target)
+}
+
+/**
+ * Re-read a browser window in bind mode and mint its *current* tab target.
+ *
+ * `set_window_frame` on a browser window can remint the CDP target/tab ids
+ * (driver 0.55.0), so a target captured before placement is stale. This binds
+ * by `{pid, window_id}` again, re-checks the origin (a freshly prepared
+ * isolated profile may still be on the browser-owned initial page), and
+ * registers the fresh target. The caller must drop the old registry entry with
+ * `forgetWebTarget` when the ids changed.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
+ * @param {object} options.lease Verified lease (pass directly; never clone).
+ * @param {number|string} options.pid Browser process id.
+ * @param {number|string} options.windowId Browser window id.
+ * @returns {Promise<{ browserPid: number, targetId: string, tabId: string,
+ *   target: object }>}
+ */
+export async function rebindBrowser({ driver, lease, pid, windowId } = {}) {
+  if (!driver || typeof driver.call !== 'function') {
+    bad('rebindBrowser requires a driver')
+  }
+  const browserPid = requirePid(pid, 'pid')
+  const window = requireWindowId(windowId)
+  assertWebGrant(lease)
+
+  const state = await callBrowser(driver, 'get_browser_state', {
+    pid: browserPid,
+    window_id: window,
+  }, 'WEB_NOT_READY')
+  const statePayload = payloadOf(state)
+  const ids = tabIdsOf(statePayload)
+  // Placement does not navigate: an isolated profile may still be on the
+  // browser-owned initial page, exactly like the immediate post-prepare bind.
+  assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
+  const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
   rememberWebTarget(lease, target, app, titleOf(statePayload))
   return targetResult(target)
