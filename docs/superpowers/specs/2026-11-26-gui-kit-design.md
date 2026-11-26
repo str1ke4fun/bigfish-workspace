@@ -106,6 +106,9 @@ observe.verify({ target, predicates }) -> VerifyResult[]
 display.snapshot({ display: 'primary', maxDimension? }) -> Image
 ```
 
+- 整屏截图只有在 `lease.displayScope` 是 `primary`、`any` 或对应显示 id 时才允许；默认 `none`，否则 `MODE_DENIED`。
+- 整屏截图走驱动的内联图片块（base64），不传 `screenshot_out_file`：gui-kit 在 WSL、驱动是 Windows 进程，Linux 路径驱动写不了。
+
 `Snapshot`：
 
 ```ts
@@ -217,6 +220,7 @@ frames.stop({ framesId })
 - `managed`：允许后台输入；默认。
 - `exclusive`：允许前台输入和 `workspace.focus`；面向游戏/独占场景。
 - 默认拒绝：不在 allow 里的应用、不在 origins 里的网页、不在 input map 里且 `defaultInput=deny` 的目标都不能输入。
+- `displayScope` 默认 `none`：整屏截图必须显式给 `primary`、`any` 或对应显示 id；不给就只能按窗口看。
 - `deny` 优先于 `allow`。
 
 ### 7.2 签发与使用
