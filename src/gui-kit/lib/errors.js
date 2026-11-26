@@ -52,12 +52,13 @@ export class GuiError extends Error {
    * @param {string} [message]
    * @param {{ retryable?: boolean, details?: object, cause?: unknown }} [extra]
    */
-  constructor(code, message, extra = {}) {
-    super(message || code, extra.cause === undefined ? undefined : { cause: extra.cause })
+  constructor(code, message, extra) {
+    const options = extra ?? {}
+    super(message || code, options.cause === undefined ? undefined : { cause: options.cause })
     this.name = 'GuiError'
     this.code = code
-    this.retryable = extra.retryable ?? CODES[code]?.retryable ?? false
-    this.details = extra.details ?? {}
+    this.retryable = options.retryable ?? CODES[code]?.retryable ?? false
+    this.details = options.details ?? {}
   }
 
   /** Wire shape used by HTTP/MCP responses: `{ ok:false, code, message, retryable }`. */

@@ -65,13 +65,15 @@ export function loadConfig(root = defaultRoot()) {
   try {
     userConfig = JSON.parse(readFileSync(configFile, 'utf8'))
   } catch (err) {
-    if (err.code === 'ENOENT') return deepMerge({}, DEFAULT_CONFIG)
+    if (err.code === 'ENOENT') return structuredClone(DEFAULT_CONFIG)
     throw new Error(`invalid config file ${configFile}: ${err.message}`, { cause: err })
   }
   if (!isPlainObject(userConfig)) {
     throw new Error(`invalid config file ${configFile}: expected a JSON object`)
   }
-  return deepMerge(DEFAULT_CONFIG, userConfig)
+  // Clone first: deepMerge only copies overridden branches, so merging onto
+  // DEFAULT_CONFIG directly would leak its nested objects into callers.
+  return deepMerge(structuredClone(DEFAULT_CONFIG), userConfig)
 }
 
 function readToken(tokenFile) {

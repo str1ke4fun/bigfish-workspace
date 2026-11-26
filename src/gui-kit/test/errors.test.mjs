@@ -62,6 +62,16 @@ test('GuiError carries details, retryability and a JSON form', () => {
   })
 })
 
+test('fail tolerates an explicit null extra argument', () => {
+  assert.throws(() => fail('TARGET_BUSY', 'busy', null), (e) => {
+    assert.ok(e instanceof GuiError)
+    assert.equal(e.code, 'TARGET_BUSY')
+    assert.equal(e.retryable, true)
+    assert.deepEqual(e.details, {})
+    return true
+  })
+})
+
 test('unknown codes fall back to 400 and are not retryable', () => {
   assert.equal(httpStatusFor('SOMETHING_ELSE'), 400)
   const err = new GuiError('SOMETHING_ELSE', 'odd')

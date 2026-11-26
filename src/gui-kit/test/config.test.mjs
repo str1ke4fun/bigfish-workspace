@@ -81,6 +81,22 @@ test('loadConfig deep-merges user config over defaults', (t) => {
   })
 })
 
+test('loadConfig isolates returned config from DEFAULT_CONFIG', (t) => {
+  const root = makeRoot(t)
+  const first = loadConfig(root)
+  first.driver.exe = '/poisoned'
+  first.audit.titles = false
+  first.media.retentionHours = 999
+  first.observe.defaultDetail = 'none'
+
+  const second = loadConfig(root)
+  assert.notEqual(second.driver, first.driver)
+  assert.equal(second.driver.exe, '')
+  assert.equal(second.audit.titles, true)
+  assert.equal(second.media.retentionHours, 24)
+  assert.equal(second.observe.defaultDetail, 'structure')
+})
+
 test('loadConfig rejects corrupt config loudly', (t) => {
   const root = makeRoot(t)
   writeFileSync(join(root, 'config.json'), '{not json')
