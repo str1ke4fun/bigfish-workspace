@@ -25,8 +25,9 @@
  * 错误约定：
  *   - 参数/策略形状错误（缺 maxTicks、策略不返回数组、动作类型不支持等）是
  *     `BAD_ARGS`，在 `frames.stop` 之后抛出；
- *   - 运行期错误（帧流、策略抛错、act.* 失败）记录在返回值里：
- *     `{ ok: false, stoppedBy: 'error', error: { code, message } }`；
+ *   - 运行期错误（帧流、策略抛错、act.* 或 frames.stop 失败）记录在返回值里：
+ *     `{ ok: false, stoppedBy: 'error', error: { code, message } }`；stop 失败
+ *     不会掩盖已经结束循环的原始错误；
  *   - `BACKGROUND_UNAVAILABLE` 只记录该动作失败，循环继续（同一 tick 的后续
  *     动作照常执行）；其他动作错误立即结束循环。
  *
@@ -35,10 +36,10 @@
  *   - `actions`: 每个执行过的动作一条 `{ tick, index, action, ok, code?, delivery? }`；
  *   - `stoppedBy`: `'maxTicks' | 'shouldStop' | 'error'`。
  *
- * CLI（示例策略：每 tick 按一次 space；`--delivery foreground` 需要 exclusive 租约）：
- *   node examples/game-loop.mjs --target <pid:windowId> --lease <secret> \
+ * CLI（推荐用环境变量传 lease；`--lease` 仅为兼容保留，会暴露在 argv 里）：
+ *   GUI_KIT_LEASE=… node examples/game-loop.mjs --target 1234:5678 \
  *     [--url <service>] [--max-ticks <n>] [--interval-ms <n>] [--delivery <mode>]
- *   GUI_KIT_LEASE=… node examples/game-loop.mjs --target 1234:5678
+ *   # 兼容写法：node examples/game-loop.mjs --target 1234:5678 --lease <secret>
  */
 
 import { pathToFileURL } from 'node:url'
@@ -51,10 +52,11 @@ const DEFAULT_MAX_TICKS = 10
 const DEFAULT_INTERVAL_MS = 0
 /**
  * `frames.next` throws `NO_NEW_FRAME` until the stream has captured its first
- * frame (or a newer one). Wait politely instead of spinning; the first capture
- * happens on the stream's own interval (0.5–1s).
+ * frame (or a newer one). Poll on this fixed interval instead of spinning or
+ * reusing `intervalMs`, so the retry bound stays 50 × 100 ms regardless of the
+ * caller's tick pacing.
  */
-const EMPTY_FRAME_WAIT_MS = 100
+const FRAME_POLL_MS = 100
 const MAX_EMPTY_FRAME_WAITS = 50
 const DELIVERIES = new Set(['background', 'foreground'])
 const ACTION_KINDS = new Set(['click', 'key'])
@@ -95,6 +97,21 @@ function defaultSleep(ms) {
 function validateClient(client) {
   if (!client || typeof client.call !== 'function') {
     throw bad('runLoop requires a client with call()')
+  }
+}
+
+function validateTarget(target) {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
+    throw bad('runLoop requires a target object')
+  }
+  if (target.kind !== 'window') {
+    throw bad("runLoop target must be { kind: 'window', pid, windowId }")
+  }
+  if (target.pid === undefined || target.pid === null || target.pid === '') {
+    throw bad('runLoop target requires pid')
+  }
+  if (target.windowId === undefined || target.windowId === null || target.windowId === '') {
+    throw bad('runLoop target requires windowId')
   }
 }
 
@@ -214,6 +231,7 @@ export async function runLoop({
   sleep = defaultSleep,
 } = {}) {
   validateClient(client)
+  validateTarget(target)
   validateOptions({ strategy, maxTicks, shouldStop, intervalMs, sleep })
 
   const result = {
@@ -240,17 +258,18 @@ export async function runLoop({
       } catch (error) {
         if (codeOf(error) !== 'NO_NEW_FRAME') throw error
         if (waits >= MAX_EMPTY_FRAME_WAITS) throw error
-        await sleep(intervalMs > 0 ? intervalMs : EMPTY_FRAME_WAIT_MS)
+        await sleep(FRAME_POLL_MS)
       }
     }
   }
 
   try {
     const started = await client.call('frames.start', { target })
-    framesId = started?.framesId
-    if (!isNonEmptyString(framesId)) {
+    const startedId = started?.framesId
+    if (!isNonEmptyString(startedId)) {
       throw new GuiError('CAPTURE_INVALID', 'frames.start returned no framesId')
     }
+    framesId = startedId
 
     for (let tick = 1; tick <= maxTicks; tick += 1) {
       const frame = await nextFrame()
@@ -294,7 +313,7 @@ export async function runLoop({
     failed = true
     fatal = error
   } finally {
-    if (framesId !== null) {
+    if (isNonEmptyString(framesId)) {
       try {
         await client.call('frames.stop', { framesId })
       } catch (error) {
@@ -318,10 +337,15 @@ export async function runLoop({
   return result
 }
 
-function parseTarget(value) {
+export function parseTarget(value) {
   const match = /^(\d+):(\d+)$/.exec(String(value ?? '').trim())
   if (!match) throw new Error('--target must be <pid:windowId> (positive integers)')
-  return { kind: 'window', pid: Number(match[1]), windowId: Number(match[2]) }
+  const pid = Number(match[1])
+  const windowId = Number(match[2])
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(windowId) || windowId <= 0) {
+    throw new Error('--target must be <pid:windowId> (positive safe integers)')
+  }
+  return { kind: 'window', pid, windowId }
 }
 
 function parsePositiveInt(value, name) {
@@ -381,13 +405,14 @@ function parseArgs(argv) {
 }
 
 const USAGE = [
-  'usage: game-loop.mjs --target <pid:windowId> [--lease <secret>]',
+  'usage: GUI_KIT_LEASE=<secret> game-loop.mjs --target <pid:windowId>',
   '       [--url <service>] [--max-ticks <n>] [--interval-ms <n>]',
   '       [--delivery background|foreground]',
   '',
   'The built-in demo strategy presses space once per tick; write your own',
   'strategy({ frame, tick }) and pass it to runLoop() for real behaviour.',
-  'Set GUI_KIT_LEASE instead of --lease to keep the secret out of argv.',
+  'GUI_KIT_LEASE keeps the secret out of argv. --lease <secret> is kept only',
+  'for compatibility and exposes the secret in the process list.',
 ].join('\n')
 
 async function main(argv) {
@@ -397,8 +422,8 @@ async function main(argv) {
     return
   }
   if (!options.target) throw new Error('missing --target <pid:windowId>')
-  const lease = options.lease || process.env.GUI_KIT_LEASE || ''
-  if (!lease) throw new Error('missing lease: use --lease or GUI_KIT_LEASE')
+  const lease = process.env.GUI_KIT_LEASE || options.lease || ''
+  if (!lease) throw new Error('missing lease: set GUI_KIT_LEASE (--lease is compatibility only)')
   const url = options.url || process.env.GUI_KIT_URL || DEFAULT_URL
 
   const client = createClient({ url, lease })

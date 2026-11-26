@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { runLoop } from '../examples/game-loop.mjs'
+import { runLoop, parseTarget } from '../examples/game-loop.mjs'
 
 const TARGET = { kind: 'window', pid: 1234, windowId: 5678 }
 
@@ -11,10 +11,11 @@ function makeFrame(seq) {
 
 /**
  * Fake client: every frames/act call is recorded. `onAction` may return a
- * response or throw; `onStart` may throw to simulate a refused stream. The
- * fake's `actions` array mirrors what the loop actually sent to act.*.
+ * response or throw; `onStart`/`onStop` may throw; `startResult` overrides the
+ * frames.start response. The fake's `actions` array mirrors what the loop
+ * actually sent to act.*.
  */
-function fakeClient({ frameFor, onAction, onStart } = {}) {
+function fakeClient({ frameFor, onAction, onStart, onStop, startResult } = {}) {
   const calls = []
   const actions = []
   let nextIndex = 0
@@ -27,7 +28,7 @@ function fakeClient({ frameFor, onAction, onStart } = {}) {
       if (name === 'frames.start') {
         if (onStart) onStart({ args })
         started = true
-        return { framesId: 'fr_test' }
+        return startResult !== undefined ? startResult : { framesId: 'fr_test' }
       }
       if (name === 'frames.next') {
         const index = nextIndex
@@ -36,7 +37,10 @@ function fakeClient({ frameFor, onAction, onStart } = {}) {
         if (frame instanceof Error) throw frame
         return frame
       }
-      if (name === 'frames.stop') return { ok: true, stopped: started }
+      if (name === 'frames.stop') {
+        if (onStop) onStop({ args })
+        return { ok: true, stopped: started }
+      }
       if (name === 'act.click' || name === 'act.key') {
         const index = actions.length
         actions.push({ name, args })
@@ -398,4 +402,179 @@ test('a non-function strategy, shouldStop or sleep is BAD_ARGS', async () => {
     (error) => error.code === 'BAD_ARGS',
   )
   assert.deepEqual(client.calls, [])
+})
+
+test('a missing or malformed target is BAD_ARGS before any client call', async () => {
+  const invalid = [
+    undefined,
+    null,
+    'w:1:2',
+    [],
+    {},
+    { kind: 'tab', targetId: 't', tabId: 'b' },
+    { kind: 'window' },
+    { kind: 'window', pid: 1 },
+    { kind: 'window', windowId: 2 },
+    { kind: 'window', pid: '', windowId: 2 },
+  ]
+
+  for (const target of invalid) {
+    const client = fakeClient()
+    await assert.rejects(
+      () => runLoop({ client, target, strategy: () => [], maxTicks: 1 }),
+      (error) => error.code === 'BAD_ARGS',
+      `expected BAD_ARGS for ${JSON.stringify(target)}`,
+    )
+    assert.deepEqual(client.calls, [])
+  }
+})
+
+test('a strategy result that is not an array is BAD_ARGS before any action call', async () => {
+  const client = fakeClient()
+  await assert.rejects(
+    () => runLoop({
+      client,
+      target: TARGET,
+      strategy: () => ({ action: 'key', key: 'space' }),
+      maxTicks: 1,
+    }),
+    (error) => error.code === 'BAD_ARGS',
+  )
+
+  assert.equal(callsNamed(client, 'act.key').length, 0)
+  assert.equal(callsNamed(client, 'act.click').length, 0)
+  assert.equal(callsNamed(client, 'frames.stop').length, 1)
+})
+
+test('a throwing shouldStop stops the loop and still stops the frame stream', async () => {
+  const client = fakeClient()
+  const r = await runLoop({
+    client,
+    target: TARGET,
+    strategy: () => [{ action: 'key', key: 'space' }],
+    maxTicks: 3,
+    shouldStop: () => { throw codedError('INTERNAL', 'stop check failed') },
+  })
+
+  assert.equal(r.ok, false)
+  assert.equal(r.stoppedBy, 'error')
+  assert.equal(r.error.code, 'INTERNAL')
+  assert.match(r.error.message, /stop check failed/)
+  assert.equal(r.ticks.length, 1)
+  assert.equal(r.actions.length, 1)
+  assert.equal(callsNamed(client, 'frames.stop').length, 1)
+})
+
+test('a malformed frames.start result is recorded and never stopped', async () => {
+  const malformed = [{}, { framesId: '' }, { framesId: '   ' }, { framesId: 42 }, null]
+
+  for (const startResult of malformed) {
+    const client = fakeClient({ startResult })
+    const r = await runLoop({ client, target: TARGET, strategy: () => [], maxTicks: 1 })
+
+    assert.equal(r.ok, false)
+    assert.equal(r.stoppedBy, 'error')
+    assert.equal(r.error.code, 'CAPTURE_INVALID')
+    assert.equal(r.ticks.length, 0)
+    assert.equal(r.actions.length, 0)
+    assert.equal(callsNamed(client, 'frames.next').length, 0)
+    assert.equal(callsNamed(client, 'frames.stop').length, 0, 'no id means nothing to stop')
+  }
+})
+
+test('NO_NEW_FRAME is retried on a fixed poll interval until a frame arrives', async () => {
+  let attempts = 0
+  const sleeps = []
+  const client = fakeClient({
+    frameFor: ({ index }) => {
+      attempts += 1
+      if (attempts <= 2) return codedError('NO_NEW_FRAME', 'no frame captured yet')
+      return makeFrame(index + 1)
+    },
+  })
+  const r = await runLoop({
+    client,
+    target: TARGET,
+    strategy: () => [],
+    maxTicks: 1,
+    intervalMs: 1000,
+    sleep: async (ms) => { sleeps.push(ms) },
+  })
+
+  assert.equal(r.ok, true)
+  assert.deepEqual(sleeps, [100, 100], 'the retry poll is fixed, not intervalMs')
+  assert.equal(callsNamed(client, 'frames.next').length, 3)
+  assert.equal(r.ticks.length, 1)
+})
+
+test('a stop failure does not mask the action or strategy error that ended the loop', async () => {
+  const stopError = codedError('DRIVER_EXIT', 'stop failed')
+
+  const actionClient = fakeClient({
+    onAction: () => codedError('INPUT_DENIED', 'input denied'),
+    onStop: () => { throw stopError },
+  })
+  const actionRun = await runLoop({
+    client: actionClient,
+    target: TARGET,
+    strategy: () => [{ action: 'key', key: 'space' }],
+    maxTicks: 2,
+  })
+
+  assert.equal(actionRun.ok, false)
+  assert.equal(actionRun.stoppedBy, 'error')
+  assert.equal(actionRun.error.code, 'INPUT_DENIED', 'the original action error wins')
+  assert.match(actionRun.error.message, /input denied/)
+  assert.equal(callsNamed(actionClient, 'frames.stop').length, 1)
+
+  const strategyClient = fakeClient({ onStop: () => { throw stopError } })
+  const strategyRun = await runLoop({
+    client: strategyClient,
+    target: TARGET,
+    strategy: () => { throw codedError('INTERNAL', 'strategy failed') },
+    maxTicks: 1,
+  })
+
+  assert.equal(strategyRun.ok, false)
+  assert.equal(strategyRun.stoppedBy, 'error')
+  assert.equal(strategyRun.error.code, 'INTERNAL', 'the original strategy error wins')
+  assert.match(strategyRun.error.message, /strategy failed/)
+  assert.equal(callsNamed(strategyClient, 'frames.stop').length, 1)
+})
+
+test('a stop failure after a clean run is recorded as the loop error', async () => {
+  const client = fakeClient({ onStop: () => { throw codedError('DRIVER_EXIT', 'stop failed') } })
+  const r = await runLoop({
+    client,
+    target: TARGET,
+    strategy: () => [{ action: 'key', key: 'space' }],
+    maxTicks: 2,
+  })
+
+  assert.equal(r.ok, false)
+  assert.equal(r.stoppedBy, 'error')
+  assert.equal(r.error.code, 'DRIVER_EXIT')
+  assert.match(r.error.message, /stop failed/)
+  assert.equal(r.ticks.length, 2, 'the completed ticks stay in the result')
+  assert.equal(r.actions.length, 2)
+  assert.equal(callsNamed(client, 'frames.stop').length, 1)
+})
+
+test('parseTarget accepts valid pid:windowId pairs and rejects zero/unsafe values', () => {
+  assert.deepEqual(parseTarget('1234:5678'), { kind: 'window', pid: 1234, windowId: 5678 })
+
+  const invalid = [
+    '0:0',
+    '0:1',
+    '1:0',
+    `${Number.MAX_SAFE_INTEGER + 1}:1`,
+    `1:${Number.MAX_SAFE_INTEGER + 1}`,
+    '1',
+    '1:2:3',
+    'abc:def',
+    '',
+  ]
+  for (const value of invalid) {
+    assert.throws(() => parseTarget(value), /positive/, `expected reject for ${value}`)
+  }
 })
