@@ -96,8 +96,11 @@ export function createMedia({ root, now = Date.now } = {}) {
         : null
     if (!buf || buf.length === 0) invalid('image buffer is empty')
 
-    const stamp = Number(clock())
-    if (!Number.isFinite(stamp)) invalid('media clock returned a non-finite time')
+    const rawStamp = Number(clock())
+    if (!Number.isFinite(rawStamp)) invalid('media clock returned a non-finite time')
+    // The id contract is `<ms>`; floor so a fractional clock cannot leak dots
+    // into the filename.
+    const stamp = Math.floor(rawStamp)
 
     const date = utcDate(stamp)
     const id = `${date}/${safePrefix(prefix)}-${stamp}-${randomBytes(4).toString('hex')}.${safeExt(ext)}`
@@ -118,10 +121,12 @@ export function createMedia({ root, now = Date.now } = {}) {
    * @param {number} [hours]
    */
   async function sweep(hours = DEFAULT_RETENTION_HOURS) {
-    const horizon = Number(hours)
-    if (!Number.isFinite(horizon) || horizon < 0) {
+    // `null` would otherwise become 0 via Number() and delete every capture;
+    // only a real number (or the omitted default) is accepted.
+    if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0) {
       invalid('retention hours must be a non-negative number')
     }
+    const horizon = hours
     const cutoff = Number(clock()) - horizon * HOUR_MS
     let removed = 0
     let kept = 0

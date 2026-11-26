@@ -31,6 +31,18 @@ const WINDOWS = [
     minimized: false,
   },
   {
+    // Same pid as window 9 but a different window: resolution must key on
+    // windowId, not pid alone. It is listed first so a pid-only match would
+    // return the wrong window.
+    window_id: 11,
+    pid: 3,
+    app_name: 'chrome.exe',
+    title: 'Chrome — other window',
+    bounds: { x: 100, y: 100, width: 640, height: 480 },
+    is_on_screen: false,
+    minimized: true,
+  },
+  {
     window_id: 9,
     pid: 3,
     app_name: 'chrome.exe',
@@ -83,6 +95,11 @@ test('targetKey is stable for all three target shapes', () => {
   assert.equal(targetKey({ kind: 'display', id: 'primary' }), 'd:primary')
   assert.equal(targetKey({ kind: 'window', pid: 2, windowId: 5 }), targetKey({ kind: 'window', pid: 2, windowId: 5 }))
   assert.throws(() => targetKey({ kind: 'nope' }), (e) => e.code === 'CAPTURE_INVALID')
+  // Missing ids must not leak `undefined` into a key.
+  assert.throws(() => targetKey({ kind: 'window', pid: 1 }), (e) => e.code === 'CAPTURE_INVALID')
+  assert.throws(() => targetKey({ kind: 'window', windowId: 1 }), (e) => e.code === 'CAPTURE_INVALID')
+  assert.throws(() => targetKey({ kind: 'tab', browserPid: 1, targetId: 'T1' }), (e) => e.code === 'CAPTURE_INVALID')
+  assert.throws(() => targetKey({ kind: 'display' }), (e) => e.code === 'CAPTURE_INVALID')
 })
 
 test('normalizeWindow maps driver fields and defaults missing ones', () => {
@@ -125,7 +142,7 @@ test('allow/deny is case-insensitive, ignores .exe, and deny wins', async () => 
 test('listWindowTargets filters by app substring and forwards the on-screen flag', async () => {
   const forApp = fakeDriver()
   const chrome = await listWindowTargets(forApp, { allow: ['chrome.exe'], app: 'CHROM' })
-  assert.deepEqual(chrome.map((t) => t.app), ['chrome.exe'])
+  assert.deepEqual(chrome.map((t) => t.windowId), [11, 9])
   assert.deepEqual(forApp.calls[0], { tool: 'list_windows', args: { on_screen_only: false } })
 
   const forScreen = fakeDriver()
@@ -154,6 +171,9 @@ test('findWindowTarget re-lists including off-screen windows and matches pid + w
     minimized: true,
     onScreen: false,
   })
+  // pid 3 also owns window 11, which is listed first: this proves the match
+  // includes windowId rather than stopping at the first pid hit.
+  assert.equal(found.windowId, 9)
   assert.deepEqual(driver.calls[0], { tool: 'list_windows', args: { on_screen_only: false } })
 
   // The driver may report ids as strings while a target holds numbers.
@@ -165,7 +185,7 @@ test('findWindowTarget re-lists including off-screen windows and matches pid + w
   assert.equal(loose.app, 'chrome.exe')
 })
 
-test('findWindowTarget throws TARGET_GONE and rejects non-window targets', async () => {
+test('findWindowTarget throws TARGET_GONE and rejects malformed/non-window targets', async () => {
   await assert.rejects(
     () => findWindowTarget(
       fakeDriver(),
@@ -174,10 +194,31 @@ test('findWindowTarget throws TARGET_GONE and rejects non-window targets', async
     ),
     (e) => e.code === 'TARGET_GONE',
   )
+  // The pid exists, but this windowId does not: still TARGET_GONE.
+  await assert.rejects(
+    () => findWindowTarget(
+      fakeDriver(),
+      { kind: 'window', pid: 3, windowId: 999 },
+      { allow: ['chrome.exe'] },
+    ),
+    (e) => e.code === 'TARGET_GONE',
+  )
   await assert.rejects(
     () => findWindowTarget(fakeDriver(), { kind: 'display', id: 'primary' }, { allow: ['Code.exe'] }),
     (e) => e.code === 'CAPTURE_INVALID',
   )
+
+  const untouched = fakeDriver()
+  await assert.rejects(
+    () => findWindowTarget(untouched, { kind: 'window', pid: 3 }, { allow: ['chrome.exe'] }),
+    (e) => e.code === 'CAPTURE_INVALID',
+  )
+  await assert.rejects(
+    () => findWindowTarget(untouched, { kind: 'window', windowId: 9 }, { allow: ['chrome.exe'] }),
+    (e) => e.code === 'CAPTURE_INVALID',
+  )
+  // Malformed targets are rejected before the driver is asked to re-list.
+  assert.equal(untouched.calls.length, 0)
 })
 
 test('listWindowTargets accepts array, plain, and text-only driver results', async () => {

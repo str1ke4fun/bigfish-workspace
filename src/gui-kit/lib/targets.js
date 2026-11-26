@@ -34,6 +34,17 @@ function appAllowed(app, { allow, deny } = {}) {
   return matchesApp(app, allow)
 }
 
+function isMissingPart(value) {
+  return value === undefined || value === null || value === ''
+}
+
+function requiredPart(value, field) {
+  if (isMissingPart(value)) {
+    throw new GuiError('CAPTURE_INVALID', `target is missing ${field}`)
+  }
+  return value
+}
+
 function toInt(value) {
   const num = Number(value)
   return Number.isFinite(num) ? Math.round(num) : 0
@@ -61,11 +72,12 @@ export function targetKey(target) {
   }
   switch (target.kind) {
     case 'window':
-      return `w:${target.pid}:${target.windowId}`
+      return `w:${requiredPart(target.pid, 'pid')}:${requiredPart(target.windowId, 'windowId')}`
     case 'tab':
-      return `t:${target.browserPid}:${target.targetId}:${target.tabId}`
+      return `t:${requiredPart(target.browserPid, 'browserPid')}`
+        + `:${requiredPart(target.targetId, 'targetId')}:${requiredPart(target.tabId, 'tabId')}`
     case 'display':
-      return `d:${target.id}`
+      return `d:${requiredPart(target.id, 'id')}`
     default:
       throw new GuiError('CAPTURE_INVALID', `unknown target kind: ${String(target.kind)}`)
   }
@@ -157,6 +169,9 @@ export async function listWindowTargets(driver, { allow, deny, app, onScreen } =
 export async function findWindowTarget(driver, target, { allow, deny } = {}) {
   if (!target || target.kind !== 'window') {
     throw new GuiError('CAPTURE_INVALID', 'findWindowTarget requires a window target')
+  }
+  if (isMissingPart(target.pid) || isMissingPart(target.windowId)) {
+    throw new GuiError('CAPTURE_INVALID', 'window target requires both pid and windowId')
   }
 
   const result = await driver.call('list_windows', { on_screen_only: false })

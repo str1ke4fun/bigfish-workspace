@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -43,6 +44,12 @@ test('saveImage defaults prefix and ext', async (t) => {
   const media = createMedia({ root: join(makeBase(t), 'media'), now: () => 0 })
   const saved = await media.saveImage(PNG)
   assert.match(saved.id, /^1970-01-01\/img-0-[0-9a-f]{8}\.png$/)
+})
+
+test('saveImage floors a fractional clock into the id millisecond field', async (t) => {
+  const media = createMedia({ root: join(makeBase(t), 'media'), now: () => 1700000000123.9 })
+  const saved = await media.saveImage(PNG, { prefix: 'frac' })
+  assert.match(saved.id, /^2023-11-14\/frac-1700000000123-[0-9a-f]{8}\.png$/)
 })
 
 test('saveImage sanitizes a traversal-looking prefix', async (t) => {
@@ -104,6 +111,36 @@ test('sweep removes only files older than the cutoff under the media root', asyn
   assert.equal(existsSync(old.path), false)
   assert.equal(existsSync(fresh.path), true)
   assert.equal(existsSync(outside), true)
+
+  // `null` must not collapse to a zero-hour horizon and delete everything.
+  await assert.rejects(() => media.sweep(null), (e) => e.code === 'CAPTURE_INVALID')
+  assert.equal(existsSync(fresh.path), true)
+})
+
+test('sweep skips symlinks under the media root', async (t) => {
+  const base = makeBase(t)
+  const root = join(base, 'media')
+  const clock = Date.UTC(2026, 10, 26, 12, 0, 0)
+  const media = createMedia({ root, now: () => clock })
+
+  const fresh = await media.saveImage(Buffer.from('fresh'), { prefix: 'fresh' })
+  const freshAt = new Date(clock - 10 * 60 * 1000)
+  utimesSync(fresh.path, freshAt, freshAt)
+
+  // A symlink pointing outside the root, with an old target. Following it
+  // would either delete the symlink or the outside file; both are forbidden.
+  const outside = join(base, 'outside.png')
+  writeFileSync(outside, 'outside')
+  const oldAt = new Date(clock - 2 * HOUR)
+  utimesSync(outside, oldAt, oldAt)
+  const link = join(root, 'link.png')
+  symlinkSync(outside, link)
+
+  const result = await media.sweep(1)
+  assert.deepEqual(result, { removed: 0, kept: 2 })
+  assert.equal(existsSync(link), true)
+  assert.equal(existsSync(outside), true)
+  assert.equal(existsSync(fresh.path), true)
 })
 
 test('sweep on a missing root is a no-op and rejects a negative horizon', async (t) => {
