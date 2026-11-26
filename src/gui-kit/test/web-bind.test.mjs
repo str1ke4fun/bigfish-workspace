@@ -7,6 +7,7 @@ import {
   browserState,
   prepareBrowser,
   rememberWebTarget,
+  webSnapshot,
 } from '../lib/web.js'
 import { targetKey } from '../lib/targets.js'
 
@@ -34,6 +35,59 @@ const BROWSER_STATE = {
     localStorage: { token: 'secret-token' },
     profile: { dir: 'C:/profiles/saas' },
   },
+}
+
+/** Driver 0.55.0 shapes, captured from the real MCP driver. */
+const PREPARE_055 = {
+  structuredContent: {
+    status: 'ok',
+    prepared: true,
+    action: 'launched_isolated_browser',
+    prepared_pid: 4888,
+    endpoint_ownership: { owned: true },
+    lifecycle: { attached: true },
+    side_effects: { launched: true },
+  },
+}
+
+const BOUND_TAB = { kind: 'tab', browserPid: 4888, targetId: 'bt-1', tabId: 'tab-1' }
+
+const BIND_055 = {
+  structuredContent: {
+    mode: 'bind',
+    status: 'ok',
+    target_id: 'bt-1',
+    // The real bind probe was about:blank; use an allowed page here because
+    // `bindBrowser` deliberately refuses the browser-owned initial page.
+    tabs: [{ tab_id: 'tab-1', active: true, title: 'Dashboard', url: ALLOWED }],
+    native_title: 'Dashboard - Google Chrome',
+    binding_quality: 'exact',
+    binding_route: 'native_cdp_window',
+    mutation_allowed: true,
+  },
+}
+
+const SNAPSHOT_055 = {
+  structuredContent: {
+    mode: 'snapshot',
+    status: 'ok',
+    target_id: 'bt-1',
+    tab_id: 'tab-1',
+    url: 'https://app.example.com/dashboard?tab=1',
+    snapshot_id: 'p1',
+    refs: [],
+    truncated: false,
+  },
+}
+
+const CHROME_055 = {
+  pid: 4888,
+  window_id: 73564,
+  app_name: 'chrome.exe',
+  title: 'about:blank - Google Chrome',
+  bounds: { x: 0, y: 0, width: 1280, height: 900 },
+  is_on_screen: true,
+  minimized: false,
 }
 
 /**
@@ -683,6 +737,71 @@ test('web.state policy uses the bound tab app, not a spoofed target.app', async 
   // bound app (evil→structure) wins, so the title stays hidden.
   assert.equal(out.title, '[标题已隐藏]')
   assert.equal(out.url, 'https://app.example.com')
+})
+
+test('0.55.0 prepare uses prepared_pid and resolves the window through list_windows', async () => {
+  const driver = fakeDriver({
+    prepare: PREPARE_055,
+    windows: [CHROME_055],
+    state: (tool, args) => {
+      // Bind mode is keyed by pid/window; snapshot mode by target/tab.
+      if (args.window_id !== undefined) return BIND_055
+      return SNAPSHOT_055
+    },
+  })
+
+  const r = await prepareBrowser({
+    driver,
+    lease: webLease(),
+    mode: 'isolated_new',
+    allowLaunch: true,
+  })
+
+  assert.equal(r.browserPid, 4888)
+  assert.equal(r.targetId, 'bt-1', 'target_id comes from the bind state')
+  assert.equal(r.tabId, 'tab-1', 'tab_id comes from tabs[active]')
+  assert.equal(targetKey(r.target), 't:bt-1:tab-1')
+  const bind = callsOf(driver, 'get_browser_state').find((call) => call.args.window_id !== undefined)
+  assert.deepEqual(bind.args, { pid: 4888, window_id: 73564 })
+})
+
+test('0.55.0 bind reads target/tab ids from tabs[] and keeps the tab title', async () => {
+  const driver = fakeDriver({
+    prepare: { structuredContent: { status: 'ok' } },
+    windows: [CHROME_055],
+    state: BIND_055,
+  })
+  const lease = webLease()
+  const r = await bindBrowser({ driver, lease, pid: 4888, windowId: 73564 })
+
+  assert.equal(r.browserPid, 4888)
+  assert.equal(r.targetId, 'bt-1')
+  assert.equal(r.tabId, 'tab-1')
+
+  // Snapshot mode has no title; the bind-time tab title is carried instead.
+  const state = await browserState({
+    driver: fakeDriver({ windows: [CHROME_055], state: SNAPSHOT_055 }),
+    lease,
+    target: r.target,
+  })
+  assert.equal(state.title, 'Dashboard', 'bind-time tab title fills the missing snapshot title')
+  assert.equal(state.url, ALLOWED)
+})
+
+test('webSnapshot without a driver title falls back to the bound tab title', async () => {
+  const driver = fakeDriver({ windows: [CHROME_055], state: SNAPSHOT_055 })
+  const lease = webLease()
+  rememberWebTarget(lease, BOUND_TAB, 'chrome', 'Bound page title')
+
+  const snap = await webSnapshot({
+    driver,
+    lease,
+    target: BOUND_TAB,
+    detail: 'full',
+    screenshot: false,
+  })
+  assert.equal(snap.title, 'Bound page title')
+  assert.equal(snap.url, ALLOWED)
 })
 
 test('capability registry exposes web.prepare/bind/state as non-input', async () => {

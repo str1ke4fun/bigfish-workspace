@@ -74,8 +74,9 @@ const knownTargets = new Map()
  * @param {object} lease Verified lease that bound the tab.
  * @param {{ kind: 'tab', targetId: string, tabId: string }} target
  * @param {string} app Driver-reported browser app (may be empty → default deny).
+ * @param {string} [title] Title observed at bind time (snapshot mode has none).
  */
-export function rememberWebTarget(lease, target, app) {
+export function rememberWebTarget(lease, target, app, title = '') {
   let key
   try {
     key = targetKey(target)
@@ -88,6 +89,7 @@ export function rememberWebTarget(lease, target, app) {
   knownTargets.delete(key)
   knownTargets.set(key, {
     app: asString(app).trim(),
+    title: asString(title).trim(),
     origins,
     leaseId: typeof lease?.id === 'string' ? lease.id : '',
   })
@@ -399,18 +401,40 @@ function pidField(source, keys) {
   return 0
 }
 
-/** Browser process id from any payload (`browser_pid`, `pid`, nested target). */
+/**
+ * Browser process id from any payload: `browser_pid`, then the 0.55.0
+ * `prepared_pid` (browser_prepare returns no `pid`), then `pid`.
+ */
 function browserPidOf(...payloads) {
+  const keys = ['browser_pid', 'browserPid', 'prepared_pid', 'preparedPid', 'pid']
   for (const payload of payloads) {
     const nested = nestedTarget(payload)
-    const pid = pidField(payload, ['browser_pid', 'browserPid', 'pid'])
-      || pidField(nested, ['browser_pid', 'browserPid', 'pid'])
+    const pid = pidField(payload, keys) || pidField(nested, keys)
     if (pid) return pid
   }
   return 0
 }
 
-/** `{ targetId, tabId }` from any payload; later payloads only fill gaps. */
+/** The active tab row (or the first tab) of a `get_browser_state` bind payload. */
+function activeTabOf(payload) {
+  const tabs = payload?.tabs
+  if (!Array.isArray(tabs)) return null
+  const usable = tabs.filter((tab) => tab && typeof tab === 'object' && !Array.isArray(tab))
+  return usable.find((tab) => tab.active === true) ?? usable[0] ?? null
+}
+
+/** A field from the active tab row, if any. */
+function tabField(payload, keys) {
+  const tab = activeTabOf(payload)
+  return tab ? stringField(tab, keys) : ''
+}
+
+/**
+ * `{ targetId, tabId }` from any payload; later payloads only fill gaps.
+ *
+ * 0.55.0 bind mode returns `target_id` plus `tabs: [{ tab_id, active, … }]`
+ * with no top-level `tab_id`, so the active tab row is part of the search.
+ */
 function tabIdsOf(...payloads) {
   let targetId = ''
   let tabId = ''
@@ -419,10 +443,12 @@ function tabIdsOf(...payloads) {
     if (!targetId) {
       targetId = stringField(payload, ['target_id', 'targetId'])
         || stringField(nested, ['target_id', 'targetId', 'id'])
+        || tabField(payload, ['target_id', 'targetId'])
     }
     if (!tabId) {
       tabId = stringField(payload, ['tab_id', 'tabId'])
         || stringField(nested, ['tab_id', 'tabId'])
+        || tabField(payload, ['tab_id', 'tabId'])
     }
   }
   return { targetId, tabId }
@@ -454,7 +480,26 @@ function urlOf(...payloads) {
     const nested = nestedTarget(payload)
     const url = stringField(payload, ['url', 'page_url', 'pageUrl'])
       || stringField(nested, ['url', 'page_url', 'pageUrl'])
+      // 0.55.0 bind mode carries the URL on the active tab row.
+      || tabField(payload, ['url', 'page_url', 'pageUrl'])
     if (url) return url
+  }
+  return ''
+}
+
+/**
+ * Page title from any payload: top-level `title`, then the active tab's
+ * `title`, then `native_title` (the window title). Snapshot mode returns no
+ * title at all, so callers fall back to the bound tab title.
+ */
+function titleOf(...payloads) {
+  for (const payload of payloads) {
+    const nested = nestedTarget(payload)
+    const title = stringField(payload, ['title'])
+      || tabField(payload, ['title'])
+      || stringField(payload, ['native_title', 'nativeTitle'])
+      || stringField(nested, ['title', 'native_title', 'nativeTitle'])
+    if (title) return title
   }
   return ''
 }
@@ -479,6 +524,29 @@ function windowsFromResult(result) {
     }
   }
   return []
+}
+
+const BROWSER_APP_RE = /chrome|msedge|brave|firefox|edge/i
+
+/**
+ * Resolve the browser window id from `list_windows({pid})`.
+ *
+ * 0.55.0 `browser_prepare` returns `prepared_pid` but no window id, so bind mode
+ * needs the window. Prefer a browser-named window for the pid; if the driver
+ * ignores the pid filter, still refuse an unrelated app.
+ */
+async function resolveBrowserWindowId(driver, browserPid) {
+  if (!browserPid) return ''
+  const result = await callBrowser(driver, 'list_windows', {
+    pid: browserPid,
+    on_screen_only: false,
+  }, 'WEB_BIND_FAILED')
+  const rows = windowsFromResult(result)
+    .filter((row) => !isMissing(windowIdOf(row)))
+  const forPid = rows.filter((row) => Number(pidField(row, ['pid'])) === Number(browserPid))
+  const browserRow = (list) => list.find((row) => BROWSER_APP_RE.test(appFieldOf(row)))
+  const chosen = browserRow(forPid) ?? forPid[0] ?? browserRow(rows) ?? rows[0]
+  return chosen ? windowIdOf(chosen) : ''
 }
 
 /** Browser app name from a window row, tab target or state payload. */
@@ -591,10 +659,16 @@ export async function prepareBrowser({
     }, 'WEB_NOT_READY')
     statePayload = payloadOf(state)
   } else {
+    // 0.55.0 isolated launch returns `prepared_pid` only; find its window via
+    // list_windows and bind with {pid, window_id}.
     const pid = browserPidOf(preparedPayload)
-    const windowId = windowIdOf(preparedPayload)
-    if (!pid || !windowId) {
-      throw new GuiError('WEB_BIND_FAILED', 'driver returned no tab target')
+    if (!pid) {
+      throw new GuiError('WEB_BIND_FAILED', 'driver returned no browser pid')
+    }
+    let windowId = windowIdOf(preparedPayload)
+    if (isMissing(windowId)) windowId = await resolveBrowserWindowId(driver, pid)
+    if (isMissing(windowId)) {
+      throw new GuiError('WEB_BIND_FAILED', 'driver returned no browser window')
     }
     const state = await callBrowser(driver, 'get_browser_state', {
       pid,
@@ -611,7 +685,7 @@ export async function prepareBrowser({
   assertOrigin(lease, urlOf(statePayload), { allowInitial: true })
   const app = await discoverBrowserApp(driver, browserPid, statePayload)
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
-  rememberWebTarget(lease, target, app)
+  rememberWebTarget(lease, target, app, titleOf(statePayload))
   return targetResult(target)
 }
 
@@ -664,7 +738,7 @@ export async function bindBrowser({ driver, lease, pid, windowId } = {}) {
     statePayload,
   )
   const target = tabTarget(browserPid, ids.targetId, ids.tabId, app)
-  rememberWebTarget(lease, target, app)
+  rememberWebTarget(lease, target, app, titleOf(statePayload))
   return targetResult(target)
 }
 
@@ -798,7 +872,11 @@ export async function browserState({
 
   // `web.state` obeys detail: title/URL are content, so `structure`/`none`
   // redact them; `none` returns metadata only.
-  const out = { url: urlForDetail(url, level), title: titleForDetail(state.title, level) }
+  // Snapshot mode carries no title; fall back to the title seen at bind time.
+  const out = {
+    url: urlForDetail(url, level),
+    title: titleForDetail(titleOf(state) || known.title, level),
+  }
   if (screenshot !== true) return out
 
   const shotResult = await callBrowser(driver, 'get_browser_state', {
@@ -1215,7 +1293,8 @@ export async function webSnapshot({
     }
   }
   snap.url = urlForDetail(url, level)
-  snap.title = titleForDetail(state.title, level)
+  // 0.55.0 snapshot mode returns no title; use the bind/tab title if we saw one.
+  snap.title = titleForDetail(titleOf(state) || known.title, level)
   snap.snapshotId = asString(state.snapshot_id ?? state.snapshotId)
   snap.captureId = asString(state.capture_id ?? state.captureId)
   snap.truncated = Boolean(state.truncated ?? state.elements_truncated ?? state.is_truncated)
@@ -1296,7 +1375,9 @@ export async function webNavigate({ driver, lease, target, url } = {}) {
   return {
     target: targetCopy(target),
     url: urlForDetail(finalUrl, level),
-    title: titleForDetail(state.title, level),
+    // Snapshot mode may omit the title; the post-navigation title is unknown
+    // rather than the stale pre-navigation one.
+    title: titleForDetail(titleOf(state), level),
   }
 }
 
