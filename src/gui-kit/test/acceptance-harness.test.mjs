@@ -177,7 +177,11 @@ function makeFakeClient(options = {}) {
         if (leases.size >= 2 && String(args.text ?? '').includes('busy-probe')) {
           throw codedError('TARGET_BUSY')
         }
-        if (typeUnavailable) throw codedError('BACKGROUND_UNAVAILABLE')
+        if (typeUnavailable) {
+          throw codedError(
+            typeof typeUnavailable === 'string' ? typeUnavailable : 'BACKGROUND_UNAVAILABLE',
+          )
+        }
         typed = typedValue ? String(args.text ?? '') : ''
         return { ok: true, delivery: 'background' }
       }
@@ -342,7 +346,7 @@ test('a default live run types into the freshly launched Notepad, not the existi
 
   assert.equal(callsNamed(client, 'workspace.launch').length, 1)
   const launches = callsNamed(client, 'workspace.launch')
-  assert.equal(launches[0].args.minimize, true)
+  assert.equal(launches[0].args.minimize, false, 'visible so background input works')
   assert.equal(launches[0].args.app, 'notepad.exe')
   // Packaged Notepad must be activated by AUMID; name/path may be refused.
   assert.equal(launches[0].args.aumid, 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App')
@@ -434,6 +438,20 @@ test('a BACKGROUND_UNAVAILABLE typing result is observed, not failed', async (t)
   assert.equal(type.actual.code, 'BACKGROUND_UNAVAILABLE')
   const readback = byId(r.results, 'P3.type-readback')
   assert.equal(readback.status, 'skipped')
+  assert.equal(r.results.some((entry) => entry.status === 'failed'
+    && ['P3.type', 'P3.type-readback'].includes(entry.id)), false)
+})
+
+test('a WINDOW_MINIMIZED typing result is observed as a fallback too', async (t) => {
+  const outDir = tmpOut(t)
+  const client = makeFakeClient({ typeUnavailable: 'WINDOW_MINIMIZED' })
+
+  const { result: r } = await runLive(client, outDir)
+
+  const type = byId(r.results, 'P3.type')
+  assert.equal(type.status, 'observed')
+  assert.equal(type.actual.code, 'WINDOW_MINIMIZED')
+  assert.equal(byId(r.results, 'P3.type-readback').status, 'skipped')
   assert.equal(r.results.some((entry) => entry.status === 'failed'
     && ['P3.type', 'P3.type-readback'].includes(entry.id)), false)
 })

@@ -26,6 +26,7 @@ const TABLE = [
   // 409 — busy, stale or unavailable delivery
   ['TARGET_BUSY', 409, true],
   ['BACKGROUND_UNAVAILABLE', 409, false],
+  ['WINDOW_MINIMIZED', 409, false],
   // Assertions cannot be trusted against a partial (truncated) tree.
   ['SNAPSHOT_TRUNCATED', 409, true],
   // 400 — malformed capture request

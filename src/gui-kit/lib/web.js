@@ -1415,7 +1415,10 @@ export async function webSnapshot({
   })
 
   if (wantedTree) {
-    snap.elements = redactElements(normalizeElements(state.elements, 'cdp'), level)
+    // 0.55.0 snapshot mode returns semantic rows as `refs`; older transports
+    // use `elements`.
+    const rows = Array.isArray(state.elements) ? state.elements : state.refs
+    snap.elements = redactElements(normalizeElements(rows, 'cdp'), level)
     if (includeQuery && !forwardQuery) {
       const needle = query.trim().toLowerCase()
       snap.elements = snap.elements.filter((element) => (

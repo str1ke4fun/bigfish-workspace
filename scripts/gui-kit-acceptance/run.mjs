@@ -13,7 +13,8 @@
  *   P0 预检     —— /health、控制 token、端口、驱动 exe/version
  *   P1 授权     —— 自建 observe 租约、targets.list、observe 下输入被拒
  *   P2 读路径   —— full 快照（有图）、structure 快照（无图）
- *   P3 后台输入 —— managed 租约、Notepad 后台 type/读回/点击、fail-closed 矩阵
+ *   P3 后台输入 —— managed 租约、新开一个可见但不在前台的未命名 Notepad 窗口、
+ *                  后台 type/读回/点击、fail-closed 矩阵
  *   P4 网页     —— 可选 --web；本地 127.0.0.1 fixture + isolated_new 浏览器
  *   P5 前台     —— 可选 --allow-foreground；会抢焦点
  *
@@ -21,7 +22,8 @@
  *   - 必须显式 --live；没有 --live 时 runAcceptance 只写 skipped 报告，不发任何请求。
  *   - 永不前台：P5 需要 --allow-foreground，且只对本脚本自建的 exclusive 租约生效。
  *   - 自建租约；不使用已存在的 managed 租约，也不打印 lease secret 或控制 token。
- *   - 只操作白名单窗口；Notepad 用新缓冲区，不保存、不覆盖用户文档。
+ *   - 只操作白名单窗口；P3 新开一个可见、不在前台、未命名的 Notepad 窗口，
+ *     不保存、不覆盖用户已有文档；新窗口检查仍然生效。
  *   - 只在 outDir 下写 report.json 和证据；不删除 outDir 以外的任何文件。
  *   - 后台输入只打时间戳标记；报告不记录输入原文。
  *
@@ -91,6 +93,12 @@ class AcceptanceError extends Error {
 
 function codeOf(error) {
   return String(error?.code ?? error?.cause?.code ?? '')
+}
+
+/** Background input unavailable for this window/session (still an observation). */
+function backgroundUnavailable(error) {
+  const code = codeOf(error)
+  return code === 'BACKGROUND_UNAVAILABLE' || code === 'WINDOW_MINIMIZED'
 }
 
 function expect(condition, message) {
@@ -519,9 +527,11 @@ export async function runAcceptance({
     })
 
     // Safety: without an explicit --target, typing always goes into a freshly
-    // launched, minimized Notepad buffer, never into a window the user may be
-    // editing. With --target, the caller owns that choice and an absent target
-    // fails instead of silently switching to another window.
+    // launched, visible but unfocused untitled Notepad window (never a window
+    // the user may be editing). It stays minimized-free so the driver accepts
+    // background input; the fresh-window check still runs. With --target, the
+    // caller owns that choice and an absent target fails instead of silently
+    // switching to another window.
     let actionTarget = null
     if (managedLease) {
       await check('P3.target', 'P3', '显式目标存在，或新开 Notepad 缓冲区', async () => {
@@ -543,7 +553,10 @@ export async function runAcceptance({
               // Packaged Notepad: `name`/`path` may return
               // background_unavailable. Do not fall back to them.
               aumid: NOTEPAD_AUMID,
-              minimize: true,
+              // Keep the new window visible: the driver refuses background
+              // input into a minimized window (window_minimized). Launch does
+              // not focus it, and the fresh-window check still applies.
+              minimize: false,
             })
           } catch (error) {
             throw new AcceptanceError(
@@ -566,7 +579,7 @@ export async function runAcceptance({
             windowId: actionTarget.windowId,
             launched: true,
             fresh: true,
-            note: '新开的最小化 Notepad 缓冲区',
+            note: '新开的未命名 Notepad 窗口（可见、不在前台）',
           }
         }
         const rows = await client.call('targets.list', {})
@@ -589,7 +602,7 @@ export async function runAcceptance({
         })
         expect(response?.ok === true, 'act.type did not report ok')
         return { chars: marker.length, delivery: response.delivery ?? 'background' }
-      }, { observedOn: (error) => codeOf(error) === 'BACKGROUND_UNAVAILABLE' })
+      }, { observedOn: backgroundUnavailable })
 
       const typeEntry = byId(results, 'P3.type')
       const typedSuccessfully = typeEntry?.status === 'passed'
@@ -630,7 +643,7 @@ export async function runAcceptance({
           })
           expect(response?.ok === true, 'act.click did not report ok')
           return { ref, result: 'ok' }
-        }, { observedOn: (error) => codeOf(error) === 'BACKGROUND_UNAVAILABLE' })
+        }, { observedOn: backgroundUnavailable })
       }
     } else {
       skip('P3.type', 'P3', '没有目标窗口')

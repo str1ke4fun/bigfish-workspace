@@ -821,6 +821,35 @@ test('webSnapshot maps CDP semantic refs and never returns profile data', async 
   assert.equal(text.includes('profiles/saas'), false)
 })
 
+test('webSnapshot maps 0.55.0 snapshot refs[] onto elements', async () => {
+  const driver = fakeDriver({
+    state: () => ({
+      structuredContent: {
+        mode: 'snapshot',
+        status: 'ok',
+        target_id: 'T-1',
+        tab_id: 'tab-9',
+        url: ALLOWED,
+        snapshot_id: 'p1',
+        // Exact 0.55.0 shape: refs rows use `node`/`label`, not role/name.
+        refs: [{ ref: 'p1:0', node: 'input', label: 'name=q id=q', frame: 'main' }],
+        truncated: false,
+      },
+    }),
+  })
+  const out = await webSnapshot({
+    driver,
+    lease: webLease(),
+    target: TAB,
+    detail: 'full',
+    screenshot: false,
+  })
+  assert.equal(out.elements.length, 1)
+  assert.equal(out.elements[0].ref, 'p1:0')
+  assert.equal(out.elements[0].role, 'input')
+  assert.equal(out.elements[0].name, 'name=q id=q')
+})
+
 test('webSnapshot detail structure redacts body text but keeps control names', async () => {
   const driver = fakeDriver()
   const out = await webSnapshot({

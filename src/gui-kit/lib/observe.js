@@ -117,7 +117,8 @@ export function normalizeElements(raw, source = 'uia') {
 
     const element = {
       ref,
-      role: asString(item.role).trim(),
+      // CDP snapshot refs use `node` for the element role; UIA rows use `role`.
+      role: asString(item.role || item.node).trim(),
       // `||`: an empty `name` must not hide a usable `label`.
       name: asString(item.name || item.label),
       value: asString(item.value),

@@ -31,6 +31,7 @@ test('CODES covers the spec §8 table and maps HTTP statuses', () => {
     CAPTURE_INVALID: 400,
     TOOL_NOT_ALLOWED: 400,
     BACKGROUND_UNAVAILABLE: 409,
+    WINDOW_MINIMIZED: 409,
     RATE_LIMITED: 429,
     ACTION_BUDGET: 429,
     DRIVER_NOT_FOUND: 500,
