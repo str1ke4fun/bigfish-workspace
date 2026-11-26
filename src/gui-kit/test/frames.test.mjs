@@ -1,0 +1,401 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { createFrames, INSPECT_FRAMES } from '../lib/frames.js'
+import { createCapabilities } from '../lib/capabilities.js'
+
+// `list_windows` shape from the real driver (see observe.test.mjs).
+const CODE_WINDOW = {
+  window_id: 5,
+  pid: 2,
+  app_name: 'Code.exe',
+  title: 'frames.js — gui-kit',
+  bounds: { x: 0, y: 0, width: 800, height: 600 },
+  is_on_screen: true,
+  minimized: false,
+}
+const WEIXIN_WINDOW = {
+  window_id: 2,
+  pid: 1,
+  app_name: 'Weixin.exe',
+  title: '微信',
+  bounds: { x: 0, y: 0, width: 800, height: 600 },
+  is_on_screen: true,
+  minimized: false,
+}
+
+const TARGET = { kind: 'window', pid: CODE_WINDOW.pid, windowId: CODE_WINDOW.window_id }
+const MANAGED_LEASE = { id: 'lse_frames', apps: { allow: ['Code.exe'], deny: [] } }
+
+/** A buffer carrying a real PNG signature and IHDR dimensions. */
+function pngFixture(width = 640, height = 480) {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(13, 0)
+  const type = Buffer.from('IHDR', 'ascii')
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  return Buffer.concat([signature, length, type, header])
+}
+
+/**
+ * Driver double for `list_windows` + `get_window_state`.
+ *
+ * `captures` replays a per-call script: a Buffer becomes an inline image, an
+ * Error is thrown, and an `isError` payload is returned verbatim. The last
+ * script entry repeats; an empty script means a fresh PNG every call.
+ */
+function fakeDriver({ windows = [CODE_WINDOW, WEIXIN_WINDOW], captures = [] } = {}) {
+  const calls = []
+  let index = 0
+  return {
+    calls,
+    async call(tool, args = {}) {
+      calls.push({ tool, args })
+      if (tool === 'list_windows') {
+        const visible = args.on_screen_only ? windows.filter((win) => win.is_on_screen) : windows
+        return { structuredContent: { windows: visible } }
+      }
+      if (tool === 'get_window_state') {
+        const scripted = captures.length > 0
+          ? captures[Math.min(index, captures.length - 1)]
+          : pngFixture()
+        index += 1
+        if (scripted instanceof Error) throw scripted
+        if (scripted?.isError) return scripted
+        return {
+          content: [{ type: 'image', data: scripted.toString('base64') }],
+          structuredContent: { snapshot_id: 's1' },
+        }
+      }
+      throw new Error(`unexpected tool: ${tool}`)
+    },
+  }
+}
+
+/** Media double: records every buffer and returns a deterministic path. */
+function fakeMedia() {
+  const saves = []
+  return {
+    saves,
+    async saveImage(buffer, options = {}) {
+      const path = `/media/frame-${saves.length + 1}.png`
+      saves.push({ buffer, options, path })
+      return { id: path.slice(path.lastIndexOf('/') + 1), path, bytes: buffer.length }
+    },
+  }
+}
+
+/** Injected timer double: `tick()` fires every live interval synchronously. */
+function fakeTimers() {
+  const intervals = new Map()
+  let nextId = 1
+  return {
+    intervals,
+    get size() {
+      return intervals.size
+    },
+    setInterval(fn, ms) {
+      const id = nextId
+      nextId += 1
+      intervals.set(id, { fn, ms })
+      return id
+    },
+    clearInterval(id) {
+      intervals.delete(id)
+    },
+    tick() {
+      for (const timer of [...intervals.values()]) timer.fn()
+    },
+    periods() {
+      return [...intervals.values()].map((timer) => timer.ms)
+    },
+  }
+}
+
+function makeFrames({ driver = fakeDriver(), media = fakeMedia(), timers = fakeTimers(), now } = {}) {
+  const frames = createFrames({
+    driver,
+    media,
+    now,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  })
+  return { frames, driver, media, timers }
+}
+
+test('start captures frames and next returns only new ones', async () => {
+  const timers = fakeTimers()
+  const driver = fakeDriver()
+  const media = fakeMedia()
+  const f = createFrames({
+    driver,
+    media,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  })
+
+  const { framesId } = f.start({ target: TARGET, fps: 1 })
+  assert.equal(typeof framesId, 'string')
+  assert.equal(timers.size, 1)
+
+  // The interval drives capture; start itself captures nothing.
+  assert.equal(driver.calls.length, 0)
+  timers.tick()
+  const a = await f.next({ framesId })
+  assert.equal(a.seq, 1)
+  assert.equal(a.image.path, media.saves[0].path)
+  assert.equal(a.image.width, 640)
+  assert.equal(a.image.height, 480)
+  assert.deepEqual(media.saves[0].buffer, pngFixture())
+
+  await assert.rejects(
+    () => f.next({ framesId, sinceSeq: 1 }),
+    (e) => e.code === 'NO_NEW_FRAME',
+  )
+
+  f.stop(framesId)
+})
+
+test('capture asks for an image only, with the 1280 default and no tree', async () => {
+  const { frames, driver, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET })
+  timers.tick()
+  await frames.next({ framesId })
+
+  const call = driver.calls.find((entry) => entry.tool === 'get_window_state')
+  assert.equal(call.args.pid, 2)
+  assert.equal(call.args.window_id, 5)
+  assert.equal(call.args.include_accessibility_tree, false)
+  assert.equal(call.args.include_screenshot, true)
+  assert.equal(call.args.max_image_dimension, 1280)
+  assert.equal('tree_format' in call.args, false)
+  frames.stop(framesId)
+})
+
+test('maxDimension is forwarded and validated', async () => {
+  const { frames, driver, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET, maxDimension: 800 })
+  timers.tick()
+  await frames.next({ framesId })
+  const call = driver.calls.find((entry) => entry.tool === 'get_window_state')
+  assert.equal(call.args.max_image_dimension, 800)
+
+  for (const maxDimension of [0, -5, 'wide', Number.NaN]) {
+    assert.throws(
+      () => frames.start({ target: TARGET, maxDimension }),
+      (e) => e.code === 'BAD_ARGS',
+      String(maxDimension),
+    )
+  }
+  frames.dispose()
+})
+
+test('fps defaults to 1 and accepts only 1 or 2', () => {
+  const { frames, timers } = makeFrames()
+
+  frames.start({ target: TARGET })
+  frames.start({ target: TARGET, fps: 2 })
+  assert.deepEqual(timers.periods(), [1000, 500])
+
+  for (const fps of [3, 0, -1, 1.5, '1', Number.NaN]) {
+    assert.throws(
+      () => frames.start({ target: TARGET, fps }),
+      (e) => e.code === 'BAD_ARGS',
+      String(fps),
+    )
+  }
+  // Rejected starts never leave a live interval behind.
+  assert.equal(timers.size, 2)
+  frames.dispose()
+})
+
+test('start requires a window target, a driver and media', () => {
+  const { frames } = makeFrames()
+  assert.throws(() => frames.start(), (e) => e.code === 'CAPTURE_INVALID')
+  assert.throws(
+    () => frames.start({ target: { kind: 'tab', targetId: 't1', tabId: '1' } }),
+    (e) => e.code === 'CAPTURE_INVALID',
+  )
+  assert.throws(
+    () => frames.start({ target: { kind: 'window', pid: 2 } }),
+    (e) => e.code === 'CAPTURE_INVALID',
+  )
+
+  const timers = fakeTimers()
+  const noDriver = createFrames({ media: fakeMedia(), setInterval: timers.setInterval, clearInterval: timers.clearInterval })
+  assert.throws(() => noDriver.start({ target: TARGET }), (e) => e.code === 'BAD_ARGS')
+
+  const noMedia = createFrames({ driver: fakeDriver(), setInterval: timers.setInterval, clearInterval: timers.clearInterval })
+  assert.throws(() => noMedia.start({ target: TARGET }), (e) => e.code === 'BAD_ARGS')
+  assert.equal(timers.size, 0)
+})
+
+test('a capture error is recorded but does not stop the stream', async () => {
+  const driver = fakeDriver({ captures: [new Error('pipe closed'), pngFixture(320, 200)] })
+  const { frames, timers } = makeFrames({ driver })
+  const { framesId } = frames.start({ target: TARGET })
+
+  timers.tick()
+  await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'NO_NEW_FRAME')
+  const failed = frames[INSPECT_FRAMES](framesId)
+  assert.equal(failed.lastError.code, 'CAPTURE_INVALID')
+  assert.equal(failed.frames.length, 0)
+  // The interval was never cleared by the failure.
+  assert.equal(timers.size, 1)
+
+  timers.tick()
+  const frame = await frames.next({ framesId })
+  assert.equal(frame.seq, 1)
+  assert.equal(frame.image.width, 320)
+  assert.equal(frame.image.height, 200)
+  assert.equal(frames[INSPECT_FRAMES](framesId).lastError, null)
+  frames.stop(framesId)
+})
+
+test('a driver isError result is a capture error, not a frame', async () => {
+  const driver = fakeDriver({
+    captures: [{ isError: true, structuredContent: { error_code: 'background_unavailable' } }, pngFixture()],
+  })
+  const { frames, timers } = makeFrames({ driver })
+  const { framesId } = frames.start({ target: TARGET })
+
+  timers.tick()
+  await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'NO_NEW_FRAME')
+  assert.equal(frames[INSPECT_FRAMES](framesId).lastError.code, 'CAPTURE_INVALID')
+
+  timers.tick()
+  assert.equal((await frames.next({ framesId })).seq, 1)
+  frames.stop(framesId)
+})
+
+test('the ring buffer keeps only the last 20 frames', async () => {
+  const { frames, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET })
+
+  for (let tick = 0; tick < 25; tick += 1) {
+    timers.tick()
+    await frames.next({ framesId })
+  }
+
+  const view = frames[INSPECT_FRAMES](framesId)
+  assert.equal(view.seq, 25)
+  assert.equal(view.frames.length, 20)
+  assert.equal(view.frames[0].seq, 6)
+  assert.equal(view.frames.at(-1).seq, 25)
+
+  // `next` still answers with the latest frame, and a newer cursor is empty.
+  assert.equal((await frames.next({ framesId })).seq, 25)
+  await assert.rejects(
+    () => frames.next({ framesId, sinceSeq: 25 }),
+    (e) => e.code === 'NO_NEW_FRAME',
+  )
+  frames.stop(framesId)
+})
+
+test('next rejects a non-numeric sinceSeq', async () => {
+  const { frames, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET })
+  timers.tick()
+  await frames.next({ framesId })
+
+  await assert.rejects(
+    () => frames.next({ framesId, sinceSeq: 'later' }),
+    (e) => e.code === 'BAD_ARGS',
+  )
+  frames.stop(framesId)
+})
+
+test('frames are stamped from the injected clock', async () => {
+  let clock = 1000
+  const { frames, timers } = makeFrames({ now: () => clock })
+  const { framesId } = frames.start({ target: TARGET })
+  clock = 1234
+  timers.tick()
+  const frame = await frames.next({ framesId })
+  assert.equal(frame.at, 1234)
+  frames.stop(framesId)
+})
+
+test('unknown streams are WATCH_NOT_FOUND and never captured', async () => {
+  const { frames } = makeFrames()
+  await assert.rejects(() => frames.next({ framesId: 'fr_nope' }), (e) => e.code === 'WATCH_NOT_FOUND')
+  await assert.rejects(() => frames.next({}), (e) => e.code === 'WATCH_NOT_FOUND')
+  await assert.rejects(
+    () => frames.next({ framesId: 'fr_nope', sinceSeq: 0 }),
+    (e) => e.code === 'WATCH_NOT_FOUND',
+  )
+})
+
+test('stop clears the interval, forgets the stream and is idempotent', async () => {
+  const { frames, timers } = makeFrames()
+  const { framesId } = frames.start({ target: TARGET })
+  assert.equal(timers.size, 1)
+
+  assert.deepEqual(frames.stop(framesId), { ok: true, stopped: true })
+  assert.equal(timers.size, 0)
+  assert.deepEqual(frames.stop(framesId), { ok: true, stopped: false })
+  await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'WATCH_NOT_FOUND')
+
+  // A stopped timer cannot capture when a stale interval somehow fires.
+  timers.tick()
+  assert.equal(frames[INSPECT_FRAMES](framesId), null)
+})
+
+test('dispose stops every stream', async () => {
+  const { frames, timers } = makeFrames()
+  const a = frames.start({ target: TARGET })
+  const b = frames.start({ target: TARGET })
+  assert.equal(timers.size, 2)
+
+  frames.dispose()
+  assert.equal(timers.size, 0)
+  for (const { framesId } of [a, b]) {
+    await assert.rejects(() => frames.next({ framesId }), (e) => e.code === 'WATCH_NOT_FOUND')
+  }
+})
+
+test('streams are independent', async () => {
+  const { frames, timers } = makeFrames()
+  const a = frames.start({ target: TARGET })
+  const b = frames.start({ target: TARGET })
+
+  timers.tick()
+  assert.equal((await frames.next({ framesId: a.framesId })).seq, 1)
+  assert.equal((await frames.next({ framesId: b.framesId })).seq, 1)
+
+  frames.stop(a.framesId)
+  timers.tick()
+  await assert.rejects(
+    () => frames.next({ framesId: a.framesId }),
+    (e) => e.code === 'WATCH_NOT_FOUND',
+  )
+  assert.equal((await frames.next({ framesId: b.framesId })).seq, 2)
+  frames.dispose()
+})
+
+test('capabilities register frames and check the lease before starting', async () => {
+  const driver = fakeDriver()
+  const media = fakeMedia()
+  const map = createCapabilities({ driver, media, leases: {}, claims: {}, now: () => 1 })
+
+  for (const name of ['frames.start', 'frames.next', 'frames.stop']) {
+    assert.equal(map.has(name), true, name)
+  }
+
+  // A denied app is refused by the target check before any stream exists.
+  await assert.rejects(
+    () => map.get('frames.start')(
+      { target: { kind: 'window', pid: 1, windowId: 2 } },
+      MANAGED_LEASE,
+    ),
+    (e) => e.code === 'APP_NOT_ALLOWED',
+  )
+  assert.equal(driver.calls.filter((entry) => entry.tool === 'get_window_state').length, 0)
+
+  // The allowed path starts a real (but immediately cleared) timer.
+  const { framesId } = await map.get('frames.start')({ target: TARGET }, MANAGED_LEASE)
+  assert.equal(typeof framesId, 'string')
+  assert.deepEqual(await map.get('frames.stop')({ framesId }), { ok: true, stopped: true })
+})

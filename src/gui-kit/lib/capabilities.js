@@ -14,8 +14,9 @@
  * acquires/releases the claim itself.
  */
 
-import { listWindowTargets, targetKey } from './targets.js'
+import { findWindowTarget, listWindowTargets, targetKey } from './targets.js'
 import { displaySnapshot, diff, find, snapshot, verify } from './observe.js'
+import { createFrames } from './frames.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
 import { GuiError } from './errors.js'
@@ -159,6 +160,7 @@ export function createCapabilities({
   audit,
 } = {}) {
   const map = new Map()
+  const frames = createFrames({ driver, media, now })
 
   map.set('targets.list', async (args = {}, lease) => listWindowTargets(driver, {
     allow: lease?.apps?.allow,
@@ -377,6 +379,25 @@ export function createCapabilities({
     media,
     maxDimension: args.maxDimension,
   }))
+
+  // Frame streams can run for a long time, so the window and its lease
+  // allow/deny are resolved once *before* an interval exists. A denied app is
+  // refused without ever starting a timer.
+  map.set('frames.start', async (args = {}, lease) => {
+    await findWindowTarget(driver, args.target, lease?.apps)
+    return frames.start({
+      target: args.target,
+      fps: args.fps,
+      maxDimension: args.maxDimension,
+    })
+  })
+
+  map.set('frames.next', async (args = {}) => frames.next({
+    framesId: args.framesId,
+    sinceSeq: args.sinceSeq,
+  }))
+
+  map.set('frames.stop', async (args = {}) => frames.stop(args.framesId))
 
   map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,
