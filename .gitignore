@@ -16,6 +16,7 @@
 !/scripts/systemd/
 !/scripts/ops/
 !/scripts/cua-acceptance/
+!/scripts/gui-kit-acceptance/
 /.tmp/
 /logs/
 /payload/house/
