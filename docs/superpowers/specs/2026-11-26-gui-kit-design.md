@@ -260,7 +260,7 @@ frames.stop({ framesId })
 
 ## 8. 错误码
 
-统一错误对象 `{ ok:false, code, message, retryable }`；HTTP 状态映射到 400/401/403/404/409/429/500。
+统一错误对象 `{ ok:false, code, message, retryable }`；HTTP 状态映射到 400/401/403/404/409/429/500/503。
 
 | code | 含义 |
 | --- | --- |
@@ -276,6 +276,9 @@ frames.stop({ framesId })
 | `BACKGROUND_UNAVAILABLE` | 驱动判定后台不可行；不自动升级 |
 | `RATE_LIMITED` / `ACTION_BUDGET` | 频率/预算 |
 | `DRIVER_NOT_FOUND` / `DRIVER_EXIT` / `DRIVER_TOOLS_MISSING` | 驱动问题 |
+| `DRIVER_NOT_CONNECTED` | 驱动未连接/正在启动（503，可重试） |
+| `TOOL_NOT_ALLOWED` | 调用不在驱动工具白名单里的工具（400） |
+| `UNKNOWN_CAPABILITY` | `/call` 的能力名不存在（404） |
 | `WEB_NOT_READY` / `WEB_BIND_FAILED` | CDP 未绑定/绑定失败 |
 | `NO_NEW_FRAME` / `WATCH_NOT_FOUND` | 帧流 |
 
