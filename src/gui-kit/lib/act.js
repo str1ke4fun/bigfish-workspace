@@ -91,11 +91,12 @@ function assertLiveLease(lease, at) {
   if (lease.revokedReason) {
     throw new GuiError('LEASE_EXPIRED', 'lease has been revoked')
   }
-  if (lease.expiresAt !== undefined && lease.expiresAt !== null) {
-    const expiresAt = Number(lease.expiresAt)
-    if (!Number.isFinite(expiresAt) || at >= expiresAt) {
-      throw new GuiError('LEASE_EXPIRED', 'lease has expired')
-    }
+  // Fail closed: a lease without a usable expiry is not trusted, even though
+  // store-issued leases always carry one. This is the second authorization
+  // check, so a hand-built/forged lease must not become immortal here.
+  const expiresAt = Number(lease.expiresAt)
+  if (!Number.isFinite(expiresAt) || at >= expiresAt) {
+    throw new GuiError('LEASE_EXPIRED', 'lease has no valid expiry')
   }
 }
 

@@ -463,6 +463,25 @@ test('expired and revoked leases fail before any driver call', async () => {
   assert.equal(driver.calls.length, 0)
 })
 
+test('leases without a finite expiry fail closed before any driver call', async () => {
+  const driver = fakeDriver()
+
+  for (const expiresAt of [undefined, Number.NaN, 'soon', 0, null]) {
+    await assert.rejects(
+      () => click({
+        driver,
+        lease: lease({ expiresAt }),
+        target: TARGET,
+        ref: 's1:2',
+        now: () => 1_000,
+      }),
+      (err) => err.code === 'LEASE_EXPIRED',
+      `expiresAt: ${String(expiresAt)}`,
+    )
+  }
+  assert.equal(driver.calls.length, 0)
+})
+
 /* -------------------------------------------------------------------- budget */
 
 test('budget exhaustion rejects before the action reaches the driver', async () => {
