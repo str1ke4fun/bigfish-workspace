@@ -48,14 +48,6 @@ function isMissing(value) {
   return value === undefined || value === null || value === ''
 }
 
-/** A required non-empty string, trimmed. */
-function requireText(value, field) {
-  if (isMissing(value)) bad(`${field} is required`)
-  const text = asString(value).trim()
-  if (!text) bad(`${field} is required`)
-  return text
-}
-
 /** A required id kept in its original type (window ids may be numeric). */
 function requireWindowId(value, field = 'windowId') {
   if (typeof value === 'number') {
