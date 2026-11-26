@@ -15,13 +15,18 @@
  * 命中即 `INPUT_DENIED`；普通代码和中文不拦。
  *
  * 本文件不碰剪贴板，也不暴露 `run_script` / `kill_app` / `move_cursor` /
- * `bring_to_front`。目标归属与输入串行由 Task 9 的 `claims` 接入；本层已经
- * 接受可选的 `claims` 依赖（`dispatch`），但暂不实现。
+ * `bring_to_front`。
+ *
+ * 目标归属（spec §7.4）：调用方可以提供可选的 `claims`。提供时，每个动作在
+ * 任何驱动调用之前先 acquire 目标 key（`targetKey(target)`）；别的租约占用
+ * 同一目标 → `TARGET_BUSY`，exclusive 租约可以抢占非独占 claim。动作结束
+ * （成功或失败）只释放本租约这一个 key 的 claim。没有 `claims` 时行为不变。
+ * 注意 claim 只是归属/记账，不替代本层的租约、delivery、input、预算闸门。
  */
 
 import { CODES, GuiError } from './errors.js'
 import { checkBudget, resolveDetail, resolveInput } from './policy.js'
-import { findWindowTarget } from './targets.js'
+import { findWindowTarget, targetKey } from './targets.js'
 
 /** 允许的 delivery；`foreground` 还要求 `lease.mode === 'exclusive'`。 */
 const DELIVERIES = Object.freeze(['background', 'foreground'])
@@ -331,12 +336,38 @@ async function callDriver(driver, tool, args) {
 }
 
 /**
- * Task 9 的接入点：目标归属/输入串行会在这里 acquire target claim，调用后
- * release。当前 `claims` 只是被接受，不改变行为。
+ * 只负责调驱动。目标归属在 `runAction` 里完成。
  */
-async function dispatch({ driver, tool, args, claims }) {
-  void claims
+async function dispatch({ driver, tool, args }) {
   return callDriver(driver, tool, args)
+}
+
+/**
+ * Task 9：目标归属。有 `claims` 时先 acquire 目标 key，再执行 `run`
+ * （目标解析、闸门、驱动调用），最后在 `finally` 里只释放本租约这一个 key。
+ *
+ * acquire 失败（`TARGET_BUSY`）发生在任何驱动调用之前；exclusive 租约用
+ * 抢占语义 acquire。release 用 key 定向释放，不能顺手清掉本租约在其它目标
+ * 上的 claim，更不能动别的租约。
+ *
+ * @template T
+ * @param {{ claims?: object, lease: object, target: object }} deps
+ * @param {() => T | Promise<T>} run
+ * @returns {Promise<T>}
+ */
+async function runAction({ claims, lease, target }, run) {
+  if (claims === undefined || claims === null) return run()
+  if (typeof claims.acquire !== 'function' || typeof claims.release !== 'function') {
+    bad('claims must expose acquire and release')
+  }
+
+  const key = targetKey(target)
+  claims.acquire(lease.id, key, { exclusive: lease.mode === 'exclusive' })
+  try {
+    return await run()
+  } finally {
+    claims.release(lease.id, key)
+  }
 }
 
 function actionResponse(delivery, result) {
@@ -400,7 +431,9 @@ function baseArgs(window, delivery) {
  * @param {number} [options.count]
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now] Clock override (tests).
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function click({
@@ -434,20 +467,22 @@ export async function click({
   const buttonText = optionalButton(button)
   const clickCount = optionalCount(count)
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.click' } })
-  const args = baseArgs(window, mode)
-  if (refText) {
-    args.element_token = refText
-  } else {
-    args.x = x
-    args.y = y
-    args.capture_id = captureText
-  }
-  if (buttonText) args.button = buttonText
-  if (clickCount) args.count = clickCount
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.click' } })
+    const args = baseArgs(window, mode)
+    if (refText) {
+      args.element_token = refText
+    } else {
+      args.x = x
+      args.y = y
+      args.capture_id = captureText
+    }
+    if (buttonText) args.button = buttonText
+    if (clickCount) args.count = clickCount
 
-  const result = await dispatch({ driver, tool: 'click', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'click', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -466,7 +501,9 @@ export async function click({
  * @param {boolean} [options.replace]
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function typeText({
@@ -491,13 +528,15 @@ export async function typeText({
     bad('replace must be a boolean')
   }
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.type', text } })
-  const args = { ...baseArgs(window, mode), text }
-  if (refText) args.element_token = refText
-  if (typeof replace === 'boolean' && supportsReplace(driver)) args.replace = replace
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.type', text } })
+    const args = { ...baseArgs(window, mode), text }
+    if (refText) args.element_token = refText
+    if (typeof replace === 'boolean' && supportsReplace(driver)) args.replace = replace
 
-  const result = await dispatch({ driver, tool: 'type_text', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'type_text', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -511,7 +550,9 @@ export async function typeText({
  * @param {string[]} [options.modifiers] Only `ctrl`/`shift`/`alt`.
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function pressKey({
@@ -530,12 +571,14 @@ export async function pressKey({
   const mods = normalizeModifiers(modifiers)
   assertSafeCombo(keyText, mods)
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.key' } })
-  const args = { ...baseArgs(window, mode), key: keyText }
-  if (mods.length > 0) args.modifiers = mods
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.key' } })
+    const args = { ...baseArgs(window, mode), key: keyText }
+    if (mods.length > 0) args.modifiers = mods
 
-  const result = await dispatch({ driver, tool: 'press_key', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'press_key', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -550,7 +593,9 @@ export async function pressKey({
  * @param {number} options.amount
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function scroll({
@@ -571,12 +616,14 @@ export async function scroll({
   if (!SCROLL_DIRECTIONS.has(dir)) bad('scroll requires direction up/down/left/right')
   if (!isFiniteNumber(amount) || amount <= 0) bad('scroll requires a positive amount')
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.scroll' } })
-  const args = { ...baseArgs(window, mode), direction: dir, amount }
-  if (refText) args.element_token = refText
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.scroll' } })
+    const args = { ...baseArgs(window, mode), direction: dir, amount }
+    if (refText) args.element_token = refText
 
-  const result = await dispatch({ driver, tool: 'scroll', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'scroll', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -591,7 +638,9 @@ export async function scroll({
  * @param {string} [options.captureId]
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function drag({
@@ -611,19 +660,21 @@ export async function drag({
   const end = pointOf(to, 'to')
   const captureText = optionalCapture(captureId)
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.drag' } })
-  const args = {
-    ...baseArgs(window, mode),
-    scope: 'window',
-    from_x: start.x,
-    from_y: start.y,
-    to_x: end.x,
-    to_y: end.y,
-  }
-  if (captureText) args.capture_id = captureText
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.drag' } })
+    const args = {
+      ...baseArgs(window, mode),
+      scope: 'window',
+      from_x: start.x,
+      from_y: start.y,
+      to_x: end.x,
+      to_y: end.y,
+    }
+    if (captureText) args.capture_id = captureText
 
-  const result = await dispatch({ driver, tool: 'drag', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'drag', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -636,7 +687,9 @@ export async function drag({
  * @param {string|string[]} options.path
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function invokeMenu({
@@ -652,11 +705,13 @@ export async function invokeMenu({
 
   const menuPath = normalizeMenuPath(path)
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.menu' } })
-  const args = { ...baseArgs(window, mode), path: menuPath }
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.menu' } })
+    const args = { ...baseArgs(window, mode), path: menuPath }
 
-  const result = await dispatch({ driver, tool: 'invoke_menu', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'invoke_menu', args })
+    return actionResponse(mode, result)
+  })
 }
 
 /**
@@ -670,7 +725,9 @@ export async function invokeMenu({
  * @param {string} options.value
  * @param {'background'|'foreground'} [options.delivery]
  * @param {() => number} [options.now]
- * @param {object} [options.claims] Reserved for Task 9 target claims.
+ * @param {{ acquire(leaseId: string, key: string, options?: object): unknown, release(leaseId: string, key?: string): unknown }} [options.claims]
+ *   Optional target claims; when provided the target is acquired before any
+ *   driver call and released in `finally`.
  * @returns {Promise<{ ok: true, delivery: string } & object>}
  */
 export async function setValue({
@@ -691,9 +748,11 @@ export async function setValue({
     throw new GuiError('INPUT_DENIED', 'setValue refuses credential-shaped text')
   }
 
-  const window = await gate({ driver, lease, target, at, kind: { kind: 'act.setValue' } })
-  const args = { ...baseArgs(window, mode), element_token: refText, value }
+  return runAction({ claims, lease, target }, async () => {
+    const window = await gate({ driver, lease, target, at, kind: { kind: 'act.setValue' } })
+    const args = { ...baseArgs(window, mode), element_token: refText, value }
 
-  const result = await dispatch({ driver, tool: 'set_value', args, claims })
-  return actionResponse(mode, result)
+    const result = await dispatch({ driver, tool: 'set_value', args })
+    return actionResponse(mode, result)
+  })
 }
