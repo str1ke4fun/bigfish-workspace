@@ -3,7 +3,16 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -24,10 +33,23 @@ test('package manifest exposes the CLI bin and it is executable', () => {
   }
 })
 
+test('a node_modules/.bin symlink still runs main', { skip: process.platform === 'win32' }, async (t) => {
+  const root = makeRoot(t)
+  const binDir = join(root, 'node_modules', '.bin')
+  mkdirSync(binDir, { recursive: true })
+  const link = join(binDir, 'gui-kit')
+  symlinkSync(bin, link)
+
+  const out = await run(['--help'], { script: link })
+  assert.equal(out.code, 0)
+  assert.match(out.stdout, /Usage:/)
+  assert.match(out.stdout, /serve/)
+})
+
 /** Run the CLI with a fully controlled environment and collect its output. */
-function run(args, { env = {}, input } = {}) {
+function run(args, { env = {}, input, script = bin } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [bin, ...args], {
+    const child = spawn(process.execPath, [script, ...args], {
       env: cleanEnv(env),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -277,6 +299,7 @@ test('doctor reports driver path/version/port and never prints the token', async
   })
   assert.equal(out.code, 0)
   const report = JSON.parse(out.stdout)
+  assert.equal(report.ok, true)
   assert.equal(report.driver.exe, 'C:\\tools\\cua-driver.exe')
   assert.equal(report.driver.version, '0.55.0')
   assert.equal(report.port, 9345)
@@ -305,11 +328,81 @@ test('doctor still reports local config when the service is unreachable', async 
   })
   assert.equal(out.code, 0)
   const report = JSON.parse(out.stdout)
+  assert.equal(report.ok, false)
   assert.equal(report.health.reachable, false)
   assert.equal(report.driver.exe, '/opt/cua-driver.exe')
   assert.equal(report.driver.version, null)
   assert.equal(report.port, 8791)
   assert.equal(report.token.file.exists, true)
+})
+
+test('doctor is not ok when no control token is available', async (t) => {
+  const root = makeRoot(t)
+  const fake = await startFake(t, (call) => (
+    call.path === '/health'
+      ? { body: { ok: true } }
+      : { status: 403, body: { ok: false, code: 'CONTROL_DENIED', message: 'denied' } }
+  ))
+  const out = await run(['doctor'], { env: { GUI_KIT_URL: fake.url, GUI_KIT_ROOT: root } })
+  assert.equal(out.code, 0)
+  const report = JSON.parse(out.stdout)
+  assert.equal(report.token.present, false)
+  assert.equal(report.health.reachable, true)
+  assert.equal(report.health.ok, true)
+  assert.equal(report.control.ok, false)
+  assert.equal(report.ok, false)
+})
+
+test('doctor redacts credentials from the printed service URL', async (t) => {
+  const root = makeRoot(t)
+  const fake = await startFake(t, () => ({ body: { ok: true } }))
+  const withCreds = fake.url.replace('http://', 'http://alice:hunter2@')
+  const out = await run(['doctor'], { env: { GUI_KIT_URL: withCreds, GUI_KIT_ROOT: root } })
+  assert.equal(out.code, 0)
+  assert.ok(!out.stdout.includes('hunter2'), 'password must not be printed')
+  assert.ok(!out.stdout.includes('alice'), 'username must not be printed')
+  const report = JSON.parse(out.stdout)
+  assert.match(report.url, /^http:\/\/127\.0\.0\.1:/)
+})
+
+test('call to an unreachable service is coded and exits 1', async () => {
+  const out = await run(['call', 'targets.list', '{}'], {
+    env: { GUI_KIT_URL: 'http://127.0.0.1:1', GUI_KIT_LEASE: 'sek' },
+  })
+  assert.equal(out.code, 1)
+  const body = JSON.parse(out.stdout)
+  assert.equal(body.ok, false)
+  assert.equal(body.code, 'GUI_KIT_UNAVAILABLE')
+  assert.match(body.message, /unreachable/i)
+})
+
+test('an unreadable token file degrades to a coded CONTROL_DENIED', async (t) => {
+  const root = makeRoot(t)
+  // A directory at the token path stats successfully but cannot be read.
+  mkdirSync(join(root, 'token'))
+  const fake = await startFake(t, () => ({ body: { ok: true } }))
+  const out = await run(['lease', 'create', '--json', '{}'], {
+    env: { GUI_KIT_URL: fake.url, GUI_KIT_ROOT: root },
+  })
+  assert.notEqual(out.code, 0)
+  assert.equal(JSON.parse(out.stdout).code, 'CONTROL_DENIED')
+  assert.equal(out.stderr, '')
+  assert.equal(fake.calls.length, 0)
+})
+
+test('commands reject unexpected extra positional arguments', async () => {
+  const cases = [
+    { args: ['call', 'targets.list', '{}', 'extra'], pattern: /takes at most/ },
+    { args: ['targets', 'extra'], pattern: /takes no arguments/ },
+    { args: ['config', 'show', 'extra'], pattern: /takes no arguments/ },
+    { args: ['lease', 'create', '--json', '{}', 'extra'], pattern: /unexpected argument/ },
+    { args: ['lease', 'revoke', 'lse_1', 'extra'], pattern: /one lease id/ },
+  ]
+  for (const { args, pattern } of cases) {
+    const out = await run(args, { env: {} })
+    assert.equal(out.code, 2, `${args.join(' ')} should exit 2`)
+    assert.match(out.stderr, pattern)
+  }
 })
 
 test('config show prints the effective configuration', async (t) => {
@@ -362,7 +455,14 @@ test('serve binds an ephemeral loopback port and logs it', async (t) => {
 
   child.kill('SIGTERM')
   const [code] = await once(child, 'close')
-  assert.equal(code, 0)
+  // Windows has no graceful SIGTERM semantics; only assert the POSIX exit code.
+  if (process.platform !== 'win32') assert.equal(code, 0)
+})
+
+test('serve rejects an empty --port value', async () => {
+  const out = await run(['serve', '--port='])
+  assert.equal(out.code, 2)
+  assert.match(out.stderr, /invalid port/)
 })
 
 function waitFor(check, timeoutMs) {

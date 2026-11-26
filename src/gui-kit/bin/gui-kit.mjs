@@ -14,8 +14,7 @@
  *   GUI_KIT_ROOT   config/state root (default ~/.gui-kit)
  */
 
-import { readFileSync, statSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 import { createClient } from '../lib/client.js'
@@ -74,21 +73,25 @@ function envToken(env) {
   return typeof env?.GUI_KIT_TOKEN === 'string' ? env.GUI_KIT_TOKEN.trim() : ''
 }
 
-/** Stat the token file without creating it; report its mode when present. */
+function modeString(mode) {
+  return (mode & 0o777).toString(8).padStart(3, '0')
+}
+
+/**
+ * Stat the token file without creating it; report its mode when present.
+ * Never throws: an unreadable path degrades to `exists: false` plus `error`,
+ * so `doctor`/`lease` can print a coded report instead of a stack trace.
+ */
 function tokenFileInfo(root) {
   const { tokenFile } = createPaths(root)
   try {
     const stat = statSync(tokenFile)
-    return {
-      path: tokenFile,
-      exists: true,
-      mode: (stat.mode & 0o777).toString(8).padStart(3, '0'),
-    }
+    return { path: tokenFile, exists: true, mode: modeString(stat.mode) }
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
       return { path: tokenFile, exists: false, mode: null }
     }
-    throw error
+    return { path: tokenFile, exists: false, mode: null, error: error?.code ?? 'UNKNOWN' }
   }
 }
 
@@ -101,11 +104,29 @@ function resolveControlToken(env, root) {
     try {
       const token = readFileSync(file.path, 'utf8').trim()
       if (token) return { token, source: 'file', file }
-    } catch {
-      // Fall through: an unreadable file is reported as no token.
+    } catch (error) {
+      return {
+        token: '',
+        source: null,
+        file: { ...file, error: error?.code ?? 'UNKNOWN' },
+      }
     }
   }
   return { token: '', source: null, file }
+}
+
+/** Remove credentials from a URL before printing it in diagnostics. */
+function redactUrl(raw) {
+  try {
+    const parsed = new URL(raw)
+    if (parsed.username || parsed.password) {
+      parsed.username = ''
+      parsed.password = ''
+    }
+    return parsed.toString().replace(/\/$/, '')
+  } catch {
+    return String(raw).replace(/\/\/[^/@]*@/, '//')
+  }
 }
 
 /** Print the failure envelope required for `call` and friends. */
@@ -142,21 +163,32 @@ function parseCallArgs(raw) {
   return { args: parsed }
 }
 
-/** Read `--flag value` or `--flag=value`; returns { value } or { error }. */
-function readFlag(argv, flag) {
+/** Parse `lease create` arguments, rejecting anything but one `--json <spec>`. */
+function parseLeaseCreateArgs(argv) {
+  let spec
+  let seen = false
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === flag) {
-      const value = argv[i + 1]
-      if (value === undefined) return { error: `${flag} requires a value` }
-      return { value }
+    if (arg === '--json') {
+      if (seen) return { error: '--json may be specified only once' }
+      if (argv[i + 1] === undefined) return { error: '--json requires a value' }
+      spec = argv[i + 1]
+      seen = true
+      i += 1
+    } else if (arg.startsWith('--json=')) {
+      if (seen) return { error: '--json may be specified only once' }
+      spec = arg.slice('--json='.length)
+      seen = true
+    } else {
+      return { error: `unexpected argument: ${arg}` }
     }
-    if (arg.startsWith(`${flag}=`)) return { value: arg.slice(flag.length + 1) }
   }
-  return {}
+  if (!seen) return { error: 'lease create requires --json <spec>' }
+  return { spec }
 }
 
 async function runCall(argv, { env, stdout, stderr, fetch }) {
+  if (argv.length > 2) return usageError(stderr, 'call takes at most two arguments')
   const [name, rawArgs] = argv
   if (!name) return usageError(stderr, 'call requires a capability name')
 
@@ -175,7 +207,7 @@ async function runCall(argv, { env, stdout, stderr, fetch }) {
   const client = createClient({ url: urlFrom(env), lease, fetch })
   try {
     const result = await client.call(name, parsed.args)
-    stdout.write(`${JSON.stringify({ ok: true, result })}\n`)
+    stdout.write(`${JSON.stringify({ ok: true, result: result ?? null })}\n`)
     return 0
   } catch (error) {
     writeFailure(stdout, error)
@@ -183,7 +215,9 @@ async function runCall(argv, { env, stdout, stderr, fetch }) {
   }
 }
 
-async function runTargets(argv, { env, stdout, fetch }) {
+async function runTargets(argv, { env, stdout, stderr, fetch }) {
+  if (argv.length > 0) return usageError(stderr, 'targets takes no arguments')
+
   const lease = leaseFrom(env)
   if (!lease) {
     writeFailure(stdout, { code: 'LEASE_REQUIRED', message: 'GUI_KIT_LEASE is required' })
@@ -202,13 +236,12 @@ async function runTargets(argv, { env, stdout, fetch }) {
 }
 
 async function runLeaseCreate(argv, { env, stdout, stderr, fetch }) {
-  const flag = readFlag(argv, '--json')
-  if (flag.error) return usageError(stderr, flag.error)
-  if (flag.value === undefined) return usageError(stderr, 'lease create requires --json <spec>')
+  const parsed = parseLeaseCreateArgs(argv)
+  if (parsed.error) return usageError(stderr, parsed.error)
 
   let spec
   try {
-    spec = JSON.parse(flag.value)
+    spec = JSON.parse(parsed.spec)
   } catch {
     writeFailure(stdout, new Error('lease spec must be valid JSON'), 'BAD_ARGS')
     return 2
@@ -241,6 +274,7 @@ async function runLeaseCreate(argv, { env, stdout, stderr, fetch }) {
 }
 
 async function runLeaseRevoke(argv, { env, stdout, stderr, fetch }) {
+  if (argv.length > 1) return usageError(stderr, 'lease revoke takes one lease id')
   const id = argv[0]
   if (!id || id.startsWith('--')) return usageError(stderr, 'lease revoke requires a lease id')
 
@@ -268,6 +302,7 @@ async function runLeaseRevoke(argv, { env, stdout, stderr, fetch }) {
 function runConfigShow(argv, { env, stdout, stderr }) {
   const sub = argv[0]
   if (sub !== 'show') return usageError(stderr, 'config expects "show"')
+  if (argv.length > 1) return usageError(stderr, 'config show takes no arguments')
 
   const root = rootFrom(env)
   try {
@@ -316,10 +351,11 @@ async function runDoctor(argv, { env, stdout, fetch }) {
   }
 
   const boundPort = Number.isInteger(state?.port) && state.port > 0 ? state.port : config.port
+  const controlOk = state !== null
   const report = {
-    ok: health.reachable && health.ok && controlCode === null,
+    ok: health.reachable && health.ok && controlOk,
     root,
-    url,
+    url: redactUrl(url),
     port: boundPort,
     configuredPort: config.port,
     token: {
@@ -334,7 +370,7 @@ async function runDoctor(argv, { env, stdout, fetch }) {
       connected: Boolean(state?.driver?.connected),
     },
     health,
-    control: { ok: state !== null, code: controlCode },
+    control: { ok: controlOk, code: controlCode },
     leases: state?.leases ?? null,
     claims: state?.claims ?? null,
   }
@@ -354,6 +390,9 @@ async function runMcp(argv, { env, stdin, stdout, stderr, fetch }) {
 }
 
 function parsePort(value) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error('invalid port: expected an integer 0-65535')
+  }
   const port = Number(value)
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`invalid port: ${value}`)
@@ -491,47 +530,76 @@ export async function main(argv = process.argv.slice(2), io = {}) {
   if (!Array.isArray(argv) || argv.length === 0) return usageError(stderr, 'missing command')
 
   const [command, ...rest] = argv
-  switch (command) {
-    case '--help':
-    case '-h':
-    case 'help':
-      stdout.write(USAGE)
-      return 0
-    case 'call':
-      return runCall(rest, { env, stdout, stderr, fetch })
-    case 'targets':
-      return runTargets(rest, { env, stdout, fetch })
-    case 'lease': {
-      const [sub, ...tail] = rest
-      if (sub === 'create') return runLeaseCreate(tail, { env, stdout, stderr, fetch })
-      if (sub === 'revoke') return runLeaseRevoke(tail, { env, stdout, stderr, fetch })
-      return usageError(stderr, 'lease expects "create" or "revoke"')
+  try {
+    switch (command) {
+      case '--help':
+      case '-h':
+      case 'help':
+        stdout.write(USAGE)
+        return 0
+      case 'call':
+        return await runCall(rest, { env, stdout, stderr, fetch })
+      case 'targets':
+        return await runTargets(rest, { env, stdout, stderr, fetch })
+      case 'lease': {
+        const [sub, ...tail] = rest
+        if (sub === 'create') return await runLeaseCreate(tail, { env, stdout, stderr, fetch })
+        if (sub === 'revoke') return await runLeaseRevoke(tail, { env, stdout, stderr, fetch })
+        return usageError(stderr, 'lease expects "create" or "revoke"')
+      }
+      case 'config': {
+        if (rest[0] === 'show') return await runConfigShow(rest, { env, stdout, stderr })
+        return usageError(stderr, 'config expects "show"')
+      }
+      case 'doctor':
+        return await runDoctor(rest, { env, stdout, fetch })
+      case 'mcp':
+        return await runMcp(rest, { env, stdin, stdout, stderr, fetch })
+      case 'serve':
+        return await runServe(rest, { env, stdout, stderr }, deps)
+      default:
+        return usageError(stderr, `unknown command: ${command}`)
     }
-    case 'config': {
-      if (rest[0] === 'show') return runConfigShow(rest, { env, stdout, stderr })
-      return usageError(stderr, 'config expects "show"')
+  } catch (error) {
+    // Last resort: never leak a stack trace or a bare rejection to the user.
+    // Long-running shells keep stdout for their protocol, so report on stderr.
+    if (command === 'serve' || command === 'mcp') {
+      const code = typeof error?.code === 'string' ? error.code : 'INTERNAL'
+      stderr.write(`gui-kit: ${code}: ${String(error?.message ?? error)}\n`)
+    } else {
+      writeFailure(stdout, error, 'INTERNAL')
     }
-    case 'doctor':
-      return runDoctor(rest, { env, stdout, fetch })
-    case 'mcp':
-      return runMcp(rest, { env, stdin, stdout, stderr, fetch })
-    case 'serve':
-      return runServe(rest, { env, stdout, stderr }, deps)
-    default:
-      return usageError(stderr, `unknown command: ${command}`)
+    return 1
   }
 }
 
-const invokedDirectly = process.argv[1]
-  && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+/**
+ * True when this module is the entrypoint. Must follow symlinks: package
+ * managers install `<pkg>/bin/gui-kit.mjs` behind a symlink such as
+ * `node_modules/.bin/gui-kit`, and a plain `resolve()` comparison would treat
+ * the symlink path and the real module path as different files.
+ */
+function isDirectInvocation() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  try {
+    const entryPath = realpathSync(entry)
+    const modulePath = realpathSync(fileURLToPath(import.meta.url))
+    return process.platform === 'win32'
+      ? entryPath.toLowerCase() === modulePath.toLowerCase()
+      : entryPath === modulePath
+  } catch {
+    return false
+  }
+}
 
-if (invokedDirectly) {
+if (isDirectInvocation()) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code
     },
     (error) => {
-      process.stderr.write(`gui-kit: ${String(error?.stack ?? error)}\n`)
+      process.stderr.write(`gui-kit: ${String(error?.message ?? error)}\n`)
       process.exitCode = 1
     },
   )
