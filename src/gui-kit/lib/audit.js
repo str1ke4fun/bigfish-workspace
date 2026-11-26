@@ -6,8 +6,9 @@
  * 文件权限 0600；多次写入通过 promise 尾链串行化，不会交错出半行。
  *
  * 不记录内容：`text`、`value`（元素值）被整个丢弃，`token`/`secret`/
- * `cookie`/`password` 等键也被丢弃，Buffer/Uint8Array 只留 `[bytes:N]`。
- * 审计写失败只记一次日志，绝不把错误抛回调用方（spec §7.5）。
+ * `cookie`/`password` 等键也被丢弃，图片字节（`data`、`png`、`jpeg` 等键，
+ * 或 Buffer/Uint8Array）只留 `[bytes:N]`/不落盘。审计写失败按“构建失败”
+ * 与“I/O 失败”分别只记一次日志，绝不把错误抛回调用方（spec §7.5）。
  */
 
 import { appendFile, chmod, mkdir } from 'node:fs/promises'
@@ -20,7 +21,20 @@ import { GuiError } from './errors.js'
 const CONTENT_KEYS = new Set(['text', 'value'])
 // 凭据形态的键：任何层级出现都不落盘。
 const SECRET_KEY_PATTERN = /secret|token|password|passwd|cookie|authorization|credential/i
-const BLOB_KEYS = new Set(['base64', 'imagebytes'])
+// 图片/二进制载荷的键：无论值是 base64 字符串还是 Buffer 都不落盘。
+const BLOB_KEYS = new Set([
+  'base64',
+  'imagebytes',
+  'data',
+  'png',
+  'jpeg',
+  'jpg',
+  'gif',
+  'webp',
+  'bmp',
+])
+// 原型相关的键一律丢弃，避免 `__proto__` 之类的键污染输出或提供继承值。
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false
@@ -34,7 +48,12 @@ function utcDate(ms) {
 
 function scrub(key, value, seen) {
   const lower = key.toLowerCase()
-  if (CONTENT_KEYS.has(lower) || BLOB_KEYS.has(lower) || SECRET_KEY_PATTERN.test(lower)) {
+  if (
+    FORBIDDEN_KEYS.has(lower)
+    || CONTENT_KEYS.has(lower)
+    || BLOB_KEYS.has(lower)
+    || SECRET_KEY_PATTERN.test(lower)
+  ) {
     return undefined
   }
   return sanitize(value, seen)
@@ -62,7 +81,7 @@ function sanitize(value, seen) {
     return value.map((item) => sanitize(item, seen))
   }
 
-  const out = {}
+  const out = Object.create(null)
   for (const [key, child] of Object.entries(value)) {
     // SAFETY: scrub returns undefined for dropped or unserializable fields.
     const clean = scrub(key, child, seen)
@@ -92,13 +111,16 @@ export function createAudit({ root, now = Date.now, log = () => {} } = {}) {
 
   const dir = createPaths(root).auditDir
   let tail = Promise.resolve()
-  let loggedFailure = false
+  let loggedBuildFailure = false
+  let loggedIoFailure = false
 
-  function reportOnce(err) {
-    if (loggedFailure) return
-    loggedFailure = true
+  function reportOnce(kind, err) {
+    const alreadyLogged = kind === 'build' ? loggedBuildFailure : loggedIoFailure
+    if (alreadyLogged) return
+    if (kind === 'build') loggedBuildFailure = true
+    else loggedIoFailure = true
     try {
-      log(`[gui-kit] audit write failed: ${String(err?.message ?? err).slice(0, 200)}`)
+      log(`[gui-kit] audit ${kind} failed: ${String(err?.message ?? err).slice(0, 200)}`)
     } catch {
       // A broken logger must not poison the serialization tail.
     }
@@ -106,16 +128,22 @@ export function createAudit({ root, now = Date.now, log = () => {} } = {}) {
 
   function buildLine(entry) {
     const clean = sanitize(entry, new WeakSet())
-    const provided = Number(clean.at)
-    // The writer owns `at`: an invalid explicit value is treated as absent so
-    // the JSON line and the file name never disagree.
+    const providedAt = clean.at
+    // The writer owns `at`: only a real finite number is accepted; null, '',
+    // [], numeric strings and inherited values are treated as absent so a
+    // bogus entry can never redirect the file to 1970 or another date.
     delete clean.at
-    let at = provided
-    if (!Number.isFinite(at)) at = Number(now())
-    if (!Number.isFinite(at)) {
-      throw new GuiError('BAD_ARGS', 'audit clock returned a non-finite time')
+    let at
+    if (typeof providedAt === 'number' && Number.isFinite(providedAt)) {
+      at = providedAt
+    } else {
+      at = Number(now())
+      if (!Number.isFinite(at)) {
+        throw new GuiError('BAD_ARGS', 'audit clock returned a non-finite time')
+      }
     }
-    return { at, file: join(dir, `${utcDate(at)}.jsonl`), line: `${JSON.stringify({ at, ...clean })}\n` }
+    const payload = Object.assign(Object.create(null), { at }, clean)
+    return { at, file: join(dir, `${utcDate(at)}.jsonl`), line: `${JSON.stringify(payload)}\n` }
   }
 
   function write(entry) {
@@ -127,7 +155,7 @@ export function createAudit({ root, now = Date.now, log = () => {} } = {}) {
     try {
       built = buildLine(entry)
     } catch (err) {
-      reportOnce(err)
+      reportOnce('build', err)
       return Promise.resolve()
     }
 
@@ -139,7 +167,7 @@ export function createAudit({ root, now = Date.now, log = () => {} } = {}) {
         // `mode` only applies when the file is created; enforce 0600 on reuse.
         await chmod(file, 0o600)
       } catch (err) {
-        reportOnce(err)
+        reportOnce('io', err)
       }
     })
     return tail

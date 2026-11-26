@@ -23,7 +23,10 @@ test('isAppAllowed: deny wins, case-insensitive, ignores .exe, default deny', ()
   assert.equal(isAppAllowed(undefined, { allow: ['code'] }), false)
   // A malformed (non-array) list is default deny, never an accidental allow.
   assert.equal(isAppAllowed('Code.exe', { allow: 'Code.exe' }), false)
-  assert.equal(isAppAllowed('Code.exe', { allow: ['Code.exe'], deny: 'Code.exe' }), true)
+  // A malformed deny must fail closed rather than silently lose to allow.
+  assert.equal(isAppAllowed('Code.exe', { allow: ['Code.exe'], deny: 'Code.exe' }), false)
+  assert.equal(isAppAllowed('Code.exe', { allow: ['Code.exe'], deny: null }), false)
+  assert.equal(isAppAllowed('Code.exe', { allow: ['Code.exe'], deny: {} }), false)
 })
 
 test('isOriginAllowed: exact http(s) origin match, no wildcards, default deny', () => {
@@ -80,6 +83,16 @@ test('resolveInput: per-app map, then default, then deny; observe can never inpu
   const observe = { mode: 'observe', input: { 'Code.exe': 'allow' }, defaultInput: 'allow' }
   assert.equal(resolveInput(observe, 'Code.exe'), 'deny')
   assert.equal(resolveInput(observe, 'notepad.exe'), 'deny')
+
+  // spec §6.2: detail 'none' only exposes metadata and refuses input, even
+  // when the input map/default says allow.
+  const noneApp = {
+    detail: { 'Code.exe': 'none' },
+    input: { 'Code.exe': 'allow' },
+    defaultInput: 'allow',
+  }
+  assert.equal(resolveInput(noneApp, 'Code.exe'), 'deny')
+  assert.equal(resolveInput({ defaultDetail: 'none', defaultInput: 'allow' }, 'anything'), 'deny')
 })
 
 test('checkBudget rate-limits 8 actions per 10s and rejects the 9th', () => {
@@ -174,4 +187,116 @@ test('checkBudget falls back to defaults for a lease without a budget', () => {
     assert.equal(checkBudget(lease, 'click', t), true)
   }
   assert.throws(() => checkBudget(lease, 'click', t), (e) => e.code === 'RATE_LIMITED')
+})
+
+test('every spec §7.3 input action is budgeted, including snake_case and driver names', () => {
+  // Table-driven: each name must consume the lifetime budget. `maxActions: 1`
+  // makes the second call fail with ACTION_BUDGET; if a name silently fell
+  // through as "observation", both calls would return true.
+  const names = [
+    // Capability names.
+    'act.click',
+    'act.type',
+    'act.key',
+    'act.scroll',
+    'act.drag',
+    'act.menu',
+    'act.set_value',
+    'web.click',
+    'web.type',
+    'web.select',
+    'web.upload',
+    'web.dialog',
+    // Bare and driver-style spellings.
+    'click',
+    'type_text',
+    'press_key',
+    'invoke_menu',
+    'set_value',
+    'setValue',
+    'scroll',
+    'drag',
+  ]
+  const typeNames = new Set(['type', 'typetext'])
+
+  names.forEach((name, index) => {
+    const last = name.split('.').pop().toLowerCase().replace(/[_-]+/g, '')
+    const kind = typeNames.has(last) ? { kind: name, text: 'x' } : name
+    const lease = {
+      id: `lse_table_${index}`,
+      budget: { maxActions: 1, maxActionsPer10s: 8, maxTypedChars: 10 },
+    }
+    assert.equal(checkBudget(lease, kind, 1000), true, name)
+    assert.throws(
+      () => checkBudget(lease, kind, 20_000),
+      (e) => e.code === 'ACTION_BUDGET',
+      name,
+    )
+  })
+})
+
+test('checkBudget fails closed on an unknown action name', () => {
+  const lease = { id: 'lse_unknown', budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 5000 } }
+  for (const name of ['act.teleport', 'teleport', 'browser_set_input_files', '', '  ']) {
+    assert.throws(
+      () => checkBudget(lease, name, 1),
+      (e) => e.code === 'BAD_ARGS',
+      JSON.stringify(name),
+    )
+  }
+  assert.throws(() => checkBudget(lease, {}, 1), (e) => e.code === 'BAD_ARGS')
+  assert.throws(() => checkBudget(lease, 42, 1), (e) => e.code === 'BAD_ARGS')
+})
+
+test('checkBudget requires typed chars for type actions instead of silently charging 0', () => {
+  const lease = { id: 'lse_bare_type', budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 0 } }
+  for (const name of ['type', 'web.type', 'type_text', 'act.type']) {
+    assert.throws(
+      () => checkBudget(lease, name, 1),
+      (e) => e.code === 'BAD_ARGS',
+      name,
+    )
+  }
+  // An object without text/chars is equally ambiguous.
+  assert.throws(() => checkBudget(lease, { kind: 'type' }, 1), (e) => e.code === 'BAD_ARGS')
+
+  // An explicit empty text is known (0 chars) and therefore valid.
+  const empty = { id: 'lse_empty_type', budget: { maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 0 } }
+  assert.equal(checkBudget(empty, { kind: 'type', text: '' }, 1), true)
+  assert.equal(checkBudget(empty, { kind: 'press_key' }, 1), true)
+})
+
+test('checkBudget free actions stay free and never consume counters', () => {
+  const lease = { id: 'lse_free', budget: { maxActions: 1, maxActionsPer10s: 1, maxTypedChars: 0 } }
+  const free = [
+    'observe.snapshot',
+    'observe.find',
+    'observe.verify',
+    'observe.diff',
+    'targets.list',
+    'display.snapshot',
+    'frames.start',
+    'frames.next',
+    'frames.stop',
+    'web.prepare',
+    'web.bind',
+    'web.state',
+    'web.snapshot',
+    'web.navigate',
+    'web.download',
+    'workspace.launch',
+    'workspace.place',
+    'workspace.focus',
+    'workspace.close',
+    'workspace.browser',
+    'session.start',
+    'session.end',
+    'record.start',
+    'record.stop',
+  ]
+  for (const name of free) {
+    assert.equal(checkBudget(lease, name, 1), true, name)
+  }
+  assert.equal(checkBudget(lease, 'click', 1), true)
+  assert.throws(() => checkBudget(lease, 'click', 2), (e) => e.code === 'RATE_LIMITED')
 })

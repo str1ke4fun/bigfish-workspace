@@ -16,12 +16,14 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 
 import { GuiError } from './errors.js'
-import { DETAILS, DEFAULT_BUDGET, INPUTS } from './policy.js'
+import { DETAILS, DEFAULT_BUDGET, INPUTS, attachBudgetState } from './policy.js'
 
 /** 默认 TTL：15 分钟（spec §7.1）。 */
 export const DEFAULT_TTL_MS = 900000
 /** 租约模式（spec §7.1）。 */
 export const MODES = Object.freeze(['observe', 'managed', 'exclusive'])
+/** 过期/撤销的租约在状态里保留多久再清理（默认 1 小时）。 */
+export const DEFAULT_PRUNE_AFTER_MS = 3_600_000
 
 const MAX_TIMER_MS = 2_147_483_647
 const SECRET_BYTES = 32
@@ -179,6 +181,9 @@ function snapshot(record) {
     expiresAt: lease.expiresAt,
   }
   if (record.revokedReason) out.revokedReason = record.revokedReason
+  // Attach the record's budget counters so every snapshot of this lease shares
+  // the same window; pruning the record also drops the counters.
+  attachBudgetState(out, record.budgetState)
   return out
 }
 
@@ -195,7 +200,10 @@ function normalizeReason(reason) {
  *   now?: () => number,
  *   audit?: { write(entry: object): unknown },
  *   ttlDefault?: number,
+ *   pruneAfterMs?: number,
  * }} [options]
+ *   `pruneAfterMs` is how long an expired/revoked lease stays visible in
+ *   `get`/`list`/`status` before its record (and budget state) is removed.
  * @returns {{
  *   create(spec?: object): { lease: object, secret: string },
  *   verify(secret: string): object | null,
@@ -206,7 +214,12 @@ function normalizeReason(reason) {
  *   dispose(): void,
  * }}
  */
-export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_TTL_MS } = {}) {
+export function createLeaseStore({
+  now = Date.now,
+  audit,
+  ttlDefault = DEFAULT_TTL_MS,
+  pruneAfterMs = DEFAULT_PRUNE_AFTER_MS,
+} = {}) {
   if (typeof now !== 'function') throw new TypeError('lease now must be a function')
   if (audit !== undefined && (audit === null || typeof audit.write !== 'function')) {
     throw new TypeError('lease audit must expose write(entry)')
@@ -214,8 +227,11 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
   if (typeof ttlDefault !== 'number' || !Number.isFinite(ttlDefault) || ttlDefault <= 0) {
     throw new TypeError('lease ttlDefault must be a positive finite number')
   }
+  if (typeof pruneAfterMs !== 'number' || !Number.isFinite(pruneAfterMs) || pruneAfterMs < 0) {
+    throw new TypeError('lease pruneAfterMs must be a non-negative finite number')
+  }
 
-  /** id -> { lease, hash: Buffer, revokedReason: string|null, timer } */
+  /** id -> { lease, hash, revokedReason, revokedAt, timer, budgetState } */
   const records = new Map()
   let disposed = false
 
@@ -247,23 +263,43 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
     }
   }
 
-  function expire(record) {
+  function expire(record, at) {
     if (record.revokedReason) return false
     record.revokedReason = 'expired'
+    record.revokedAt = Number.isFinite(at) ? at : record.lease.expiresAt
     clearTimer(record)
     emit({ event: 'lease.expire', leaseId: record.lease.id })
     return true
   }
 
-  /** 标记一个租约的 TTL 到期（若已到期）。 */
-  function sweepOne(record) {
-    if (record.revokedReason) return
-    const ms = currentTime()
-    if (ms !== null && ms >= record.lease.expiresAt) expire(record)
+  /** Drop revoked/expired records once the grace period has elapsed. */
+  function pruneRevoked(at) {
+    for (const [id, record] of records) {
+      if (!record.revokedReason || record.revokedAt === null) continue
+      if (at - record.revokedAt >= pruneAfterMs) {
+        clearTimer(record)
+        records.delete(id)
+      }
+    }
   }
 
-  function sweepAll() {
-    for (const record of records.values()) sweepOne(record)
+  /** Mark one lease's TTL and prune it when it is past the grace period. */
+  function sweepOne(record) {
+    const ms = currentTime()
+    if (ms === null) return
+    if (!record.revokedReason && ms >= record.lease.expiresAt) expire(record, ms)
+    if (record.revokedReason && record.revokedAt !== null && ms - record.revokedAt >= pruneAfterMs) {
+      clearTimer(record)
+      records.delete(record.lease.id)
+    }
+  }
+
+  function sweepAll(ms = currentTime()) {
+    if (ms === null) return
+    for (const record of records.values()) {
+      if (!record.revokedReason && ms >= record.lease.expiresAt) expire(record, ms)
+    }
+    pruneRevoked(ms)
   }
 
   function scheduleExpiry(record) {
@@ -271,7 +307,7 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
     if (ms === null) return
     const delay = record.lease.expiresAt - ms
     if (delay <= 0) {
-      expire(record)
+      expire(record, ms)
       return
     }
     // setTimeout cannot represent delays beyond a signed 32-bit int. Larger
@@ -280,7 +316,10 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
     record.timer = setTimeout(() => {
       record.timer = null
       const at = currentTime()
-      if (at !== null && at >= record.lease.expiresAt) expire(record)
+      if (at !== null && at >= record.lease.expiresAt) {
+        expire(record, at)
+        pruneRevoked(at)
+      }
     }, delay)
     record.timer.unref?.()
   }
@@ -321,7 +360,14 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
       expiresAt,
     }
 
-    const record = { lease, hash, revokedReason: null, timer: null }
+    const record = {
+      lease,
+      hash,
+      revokedReason: null,
+      revokedAt: null,
+      timer: null,
+      budgetState: { count: 0, typedChars: 0, times: [] },
+    }
     records.set(id, record)
     scheduleExpiry(record)
     emit({
@@ -344,6 +390,10 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
     // A broken clock cannot enforce the TTL, so fail closed.
     if (ms === null) return null
 
+    // Expire/prune stale leases before scanning so the map stays bounded and
+    // verify is O(live leases), not O(every lease ever issued).
+    sweepAll(ms)
+
     for (const record of records.values()) {
       let matches = false
       try {
@@ -354,7 +404,7 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
       if (!matches) continue
 
       if (ms >= record.lease.expiresAt) {
-        expire(record)
+        expire(record, ms)
         return null
       }
       if (record.revokedReason) return null
@@ -368,7 +418,8 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
     const record = records.get(id)
     if (!record) return null
     sweepOne(record)
-    return snapshot(record)
+    // sweepOne may have pruned a lease past the grace period.
+    return records.has(id) ? snapshot(record) : null
   }
 
   function revoke(id, reason) {
@@ -378,12 +429,14 @@ export function createLeaseStore({ now = Date.now, audit, ttlDefault = DEFAULT_T
 
     // If the TTL already elapsed, expiry wins and is recorded as such.
     sweepOne(record)
+    if (!records.has(id)) return false
     if (record.revokedReason) {
       clearTimer(record)
       return true
     }
 
     record.revokedReason = normalizeReason(reason)
+    record.revokedAt = currentTime() ?? record.lease.expiresAt
     clearTimer(record)
     emit({ event: 'lease.revoke', leaseId: record.lease.id, reason: record.revokedReason })
     return true

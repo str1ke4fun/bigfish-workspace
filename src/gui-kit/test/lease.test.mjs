@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { createPaths } from '../lib/config.js'
 import { createAudit } from '../lib/audit.js'
 import { createLeaseStore } from '../lib/lease.js'
+import { checkBudget, readBudget } from '../lib/policy.js'
 
 /** Per-test scratch dir under the OS temp dir. */
 function makeRoot(t) {
@@ -282,4 +283,164 @@ test('audit logs the first write failure once and never rejects', async (t) => {
   await assert.doesNotReject(() => audit.write({ event: 'one' }))
   await assert.doesNotReject(() => audit.write({ event: 'two' }))
   assert.equal(logs.length, 1)
+})
+
+test('lease.create and lease.revoke audit entries carry no secret or hash', () => {
+  const audit = fakeAudit()
+  const store = createLeaseStore({ now: () => 1, audit })
+  const { lease, secret } = store.create({ actor: 'test', mode: 'managed' })
+  store.revoke(lease.id, 'done')
+
+  assert.deepEqual(audit.entries.map((entry) => entry.event), ['lease.create', 'lease.revoke'])
+  const raw = JSON.stringify(audit.entries)
+  assert.equal(raw.includes(secret), false)
+  assert.equal(raw.includes('hash'), false)
+  assert.equal(raw.includes('secret'), false)
+  for (const entry of audit.entries) {
+    assert.equal(Object.hasOwn(entry, 'secret'), false)
+    assert.equal(Object.hasOwn(entry, 'hash'), false)
+  }
+})
+
+test('mutating a public lease view cannot change store state', () => {
+  const store = createLeaseStore({ now: () => 1 })
+  const { secret } = store.create({
+    mode: 'managed',
+    apps: { allow: ['Code.exe'], deny: ['Weixin.exe'] },
+    web: { origins: ['https://example.com'] },
+    detail: { 'Code.exe': 'full' },
+    input: { 'Code.exe': 'allow' },
+    ttlMs: 60_000,
+  })
+
+  const view = store.verify(secret)
+  view.mode = 'exclusive'
+  view.apps.allow.push('Evil.exe')
+  view.apps.deny.length = 0
+  view.web.origins.push('https://evil.example')
+  view.detail['Code.exe'] = 'none'
+  view.input['Code.exe'] = 'deny'
+  view.budget.maxActions = 9999
+  view.revokedReason = 'tampered'
+  view.expiresAt = 0
+
+  const again = store.verify(secret)
+  assert.equal(again.mode, 'managed')
+  assert.deepEqual(again.apps, { allow: ['Code.exe'], deny: ['Weixin.exe'] })
+  assert.deepEqual(again.web, { origins: ['https://example.com'] })
+  assert.equal(again.detail['Code.exe'], 'full')
+  assert.equal(again.input['Code.exe'], 'allow')
+  assert.equal(again.budget.maxActions, 40)
+  assert.equal(again.revokedReason, undefined)
+  assert.equal(again.expiresAt, 60_001)
+
+  // list()/status() snapshots are isolated too.
+  const listed = store.list()[0]
+  listed.apps.allow.length = 0
+  listed.detail['Code.exe'] = 'none'
+  assert.deepEqual(store.list()[0].apps.allow, ['Code.exe'])
+  assert.equal(store.list()[0].detail['Code.exe'], 'full')
+})
+
+test('budget counters are shared across snapshots and pruned with the record', () => {
+  let t = 1000
+  const store = createLeaseStore({ now: () => t, pruneAfterMs: 100 })
+  const { lease, secret } = store.create({ ttlMs: 10 })
+
+  const first = store.verify(secret)
+  assert.equal(checkBudget(first, 'click', t), true)
+  assert.equal(readBudget(first).count, 1)
+  // A later snapshot of the same lease sees the same counters.
+  assert.equal(readBudget(store.get(lease.id)).count, 1)
+
+  // At expiry the lease is marked, but remains visible during the grace period.
+  t = 1110
+  assert.equal(store.verify(secret), null)
+  assert.equal(store.get(lease.id).revokedReason, 'expired')
+
+  // Past the grace period the record and its counters are gone.
+  t = 1211
+  assert.deepEqual(store.list(), [])
+  assert.equal(store.get(lease.id), null)
+  assert.equal(store.status().total, 0)
+  // No global by-id budget map survives: a fresh object reusing the id is empty.
+  assert.deepEqual(readBudget({ id: lease.id }), { count: 0, typedChars: 0, window: 0 })
+
+  assert.throws(() => createLeaseStore({ pruneAfterMs: -1 }), TypeError)
+})
+
+test('audit scrubs image payload keys while keeping a screenshot path', async (t) => {
+  const root = makeRoot(t)
+  const audit = createAudit({ root, now: () => 0 })
+  const blob = 'BASE64BLOB'
+  await audit.write({
+    event: 'capture',
+    image: { path: '/tmp/shot.png', data: blob, png: blob, jpeg: blob },
+    data: blob,
+    png: blob,
+    jpeg: blob,
+    jpg: blob,
+    gif: blob,
+    webp: blob,
+    bmp: blob,
+    imageBytes: blob,
+    base64: blob,
+    bytes: Buffer.from(blob),
+  })
+
+  const raw = readFileSync(join(createPaths(root).auditDir, '1970-01-01.jsonl'), 'utf8')
+  assert.equal(raw.includes(blob), false)
+  const line = JSON.parse(raw.trim())
+  assert.equal(line.image.path, '/tmp/shot.png')
+  assert.equal(line.bytes, `[bytes:${blob.length}]`)
+  for (const key of ['data', 'png', 'jpeg', 'jpg', 'gif', 'webp', 'bmp', 'imageBytes', 'base64']) {
+    assert.equal(Object.hasOwn(line, key), false, key)
+  }
+  assert.equal(Object.hasOwn(line.image, 'data'), false)
+  assert.equal(Object.hasOwn(line.image, 'png'), false)
+})
+
+test('audit accepts only a real finite numeric at and ignores inherited values', async (t) => {
+  const root = makeRoot(t)
+  const clock = Date.UTC(2026, 10, 26, 12, 0, 0)
+  const audit = createAudit({ root, now: () => clock })
+
+  for (const at of [null, '', '1700000000000', [], {}, Number.NaN]) {
+    await audit.write({ event: 'bad-at', at })
+  }
+  const protoEntry = JSON.parse('{"event":"proto","__proto__":{"at":123}}')
+  await audit.write(protoEntry)
+
+  const lines = readFileSync(join(createPaths(root).auditDir, '2026-11-26.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+
+  assert.equal(lines.length, 7)
+  for (const line of lines) assert.equal(line.at, clock)
+  assert.equal(Object.hasOwn(lines[6], '__proto__'), false)
+  // No prototype pollution leaked into ordinary objects.
+  assert.equal({}.at, undefined)
+})
+
+test('audit logs build-time and I/O failures separately, once each', async (t) => {
+  const root = makeRoot(t)
+  const blocker = join(root, 'blocked')
+  writeFileSync(blocker, 'not a directory')
+  let clock = Number.NaN
+  const logs = []
+  const audit = createAudit({ root: blocker, now: () => clock, log: (msg) => logs.push(msg) })
+
+  // Build failures (broken clock) are logged once, not per write.
+  await audit.write({ event: 'build-1' })
+  await audit.write({ event: 'build-2' })
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /build/)
+
+  // A later I/O failure has its own budget of one log line.
+  clock = 0
+  await audit.write({ event: 'io-1' })
+  await audit.write({ event: 'io-2' })
+  assert.equal(logs.length, 2)
+  assert.match(logs[1], /io/)
 })
