@@ -8,6 +8,7 @@ import { createService } from '../lib/service.js'
 import { createCapabilities } from '../lib/capabilities.js'
 import { createPaths } from '../lib/config.js'
 import { GuiError } from '../lib/errors.js'
+import { ownsTarget, releaseOwned } from '../lib/workspace.js'
 
 const WINDOW = {
   window_id: 'w1',
@@ -56,6 +57,15 @@ function fakeDriver({ failStart = false, failCall = null, clickGate = null, onCl
       switch (tool) {
         case 'list_windows':
           return { structuredContent: { windows: [WINDOW] } }
+        case 'launch_app':
+          return {
+            structuredContent: {
+              pid: WINDOW.pid,
+              name: args.name,
+              active: false,
+              windows: [WINDOW],
+            },
+          }
         case 'get_window_state':
           return {
             structuredContent: {
@@ -286,6 +296,10 @@ test('createCapabilities registers exactly the registered names', () => {
     'observe.find',
     'observe.snapshot',
     'observe.verify',
+    'record.start',
+    'record.stop',
+    'session.end',
+    'session.start',
     'targets.list',
     'web.bind',
     'web.click',
@@ -298,7 +312,41 @@ test('createCapabilities registers exactly the registered names', () => {
     'web.state',
     'web.type',
     'web.upload',
+    'workspace.browser',
+    'workspace.close',
+    'workspace.focus',
+    'workspace.launch',
+    'workspace.place',
   ])
+})
+
+test('revoking a lease releases its workspace ownership', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { lease, secret } = await svc.mintLease(MANAGED)
+  const out = await svc.call('workspace.launch', { app: 'Code' }, secret)
+  assert.equal(ownsTarget(lease.id, out.target), true)
+
+  assert.equal(svc.revokeLease(lease.id), true)
+  assert.equal(ownsTarget(lease.id, out.target), false)
+  assert.equal(releaseOwned(lease.id), false)
+})
+
+test('disposing the service releases workspace ownership', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { lease, secret } = await svc.mintLease(MANAGED)
+  const out = await svc.call('workspace.launch', { app: 'Code' }, secret)
+  assert.equal(ownsTarget(lease.id, out.target), true)
+
+  svc.dispose()
+  assert.equal(ownsTarget(lease.id, out.target), false)
 })
 
 test('two simultaneous first leases share one driver start', async (t) => {

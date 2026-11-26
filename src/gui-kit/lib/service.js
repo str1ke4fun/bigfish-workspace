@@ -30,6 +30,7 @@ import { GuiError } from './errors.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
+import { releaseOwned } from './workspace.js'
 
 const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
 
@@ -113,12 +114,17 @@ export function createService({
   let boundPort = null
   let disposed = false
 
-  /** A lease ended: drop its claims and stop the driver if it is now idle. */
+  /** A lease ended: drop its claims, workspace ownership and stop an idle driver. */
   function onLeaseEnd(lease) {
     try {
       claims.releaseAll(lease.id)
     } catch {
       // Claims already gone or a custom store failed; never break the lease.
+    }
+    try {
+      releaseOwned(lease.id)
+    } catch {
+      // Ownership cleanup is best effort; it must never break revocation.
     }
     maybeStopDriver()
   }
@@ -456,6 +462,12 @@ export function createService({
     } catch {
       // The revoke hook already tried; never break the control call.
     }
+    try {
+      // Covers an already-ended lease whose revoke hook did not run.
+      releaseOwned(id)
+    } catch {
+      // Never break the control call.
+    }
     maybeStopDriver()
     return revoked
   }
@@ -523,6 +535,13 @@ export function createService({
       } catch {
         // Ignore.
       }
+    }
+    // The lease store does not run revocation hooks on dispose; release each
+    // lease's workspace ownership here so the module map does not leak.
+    try {
+      for (const lease of leases.list()) releaseOwned(lease.id)
+    } catch {
+      // Shutdown cleanup is best effort.
     }
     leases.dispose()
   }

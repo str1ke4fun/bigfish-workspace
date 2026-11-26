@@ -32,6 +32,17 @@ import {
   webType,
   webUpload,
 } from './web.js'
+import {
+  close,
+  focus,
+  launch,
+  openBrowser,
+  place,
+  recordStart,
+  recordStop,
+  sessionEnd,
+  sessionStart,
+} from './workspace.js'
 
 /** Names treated as input for lease-mode gating by the service. */
 const INPUT_NAMES = new Set([
@@ -50,6 +61,15 @@ const INPUT_NAMES = new Set([
   'web.select',
   'web.upload',
   'web.dialog',
+  // Workspace actions that mutate the desktop. `session.*` and `record.*` are
+  // lifecycle operations, not input. Launch/close/browser are included here
+  // even though `web.prepare` is not, because they also start/stop/re-layout
+  // desktop UI; an observe lease must stay read-only.
+  'workspace.launch',
+  'workspace.place',
+  'workspace.focus',
+  'workspace.close',
+  'workspace.browser',
 ])
 
 /**
@@ -253,6 +273,70 @@ export function createCapabilities({
     action: args.action,
     now,
   })))
+
+  map.set('workspace.launch', async (args = {}, lease) => launch({
+    driver,
+    lease,
+    app: args.app,
+    args: args.args,
+    minimize: args.minimize,
+  }))
+
+  map.set('workspace.place', async (args = {}, lease) => locked(args.target, lease, leases, now, () => place({
+    driver,
+    lease,
+    target: args.target,
+    display: args.display,
+    x: args.x,
+    y: args.y,
+    width: args.width,
+    height: args.height,
+  })))
+
+  map.set('workspace.focus', async (args = {}, lease) => locked(args.target, lease, leases, now, () => focus({
+    driver,
+    lease,
+    target: args.target,
+  })))
+
+  map.set('workspace.close', async (args = {}, lease) => locked(args.target, lease, leases, now, () => close({
+    driver,
+    lease,
+    target: args.target,
+  })))
+
+  map.set('workspace.browser', async (args = {}, lease) => openBrowser({
+    driver,
+    lease,
+    mode: args.mode,
+    name: args.name,
+    display: args.display,
+  }))
+
+  map.set('session.start', async (args = {}, lease) => sessionStart({
+    driver,
+    lease,
+    label: aliasArg(args, 'label', 'session'),
+    cursor: args.cursor,
+  }))
+
+  map.set('session.end', async (args = {}, lease) => sessionEnd({
+    driver,
+    lease,
+    label: aliasArg(args, 'label', 'session'),
+  }))
+
+  map.set('record.start', async (args = {}, lease) => recordStart({
+    driver,
+    lease,
+    outputDir: aliasArg(args, 'outputDir', 'output_dir'),
+  }))
+
+  map.set('record.stop', async (args = {}, lease) => recordStop({
+    driver,
+    lease,
+    label: aliasArg(args, 'label', 'session'),
+  }))
 
   map.set('observe.snapshot', async (args = {}, lease) => snapshot({
     driver,

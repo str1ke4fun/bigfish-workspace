@@ -96,7 +96,7 @@ test('scrubEnv drops credentials and DSH_* but keeps PATH', () => {
   assert.deepEqual(out, { PATH: '/usr/bin', HOME: '/home/test' })
 })
 
-test('DRIVER_TOOLS is the exact 24-tool ceiling', () => {
+test('DRIVER_TOOLS is the exact 26-tool ceiling', () => {
   assert.ok(DRIVER_TOOLS instanceof Set)
   assert.deepEqual([...DRIVER_TOOLS].sort(), [
     'browser_click',
@@ -120,10 +120,17 @@ test('DRIVER_TOOLS is the exact 24-tool ceiling', () => {
     'scroll',
     'set_value',
     'set_window_frame',
+    'start_recording',
     'start_session',
+    'stop_recording',
     'type_text',
     'verify_state',
   ])
+})
+
+test('recording tools are inside the driver ceiling', () => {
+  assert.equal(DRIVER_TOOLS.has('start_recording'), true)
+  assert.equal(DRIVER_TOOLS.has('stop_recording'), true)
 })
 
 test('every tool sent by act/observe/targets is inside the driver ceiling', () => {
