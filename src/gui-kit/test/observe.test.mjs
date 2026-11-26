@@ -271,6 +271,39 @@ test('full keeps names/values and captures a screenshot by default', async (t) =
   assert.equal(stateCall.args.max_image_dimension, 1280)
 })
 
+test('top-level capture metadata is merged into the structured snapshot', async (t) => {
+  const root = await tempRoot(t)
+  const media = fakeMedia(root)
+  const png = pngFixture(250, 458)
+  // Exact 0.55.0 split: elements/snapshot_id in structuredContent, capture and
+  // screenshot metadata on the bare tool result.
+  const driver = fakeDriver({
+    windowResult: {
+      structuredContent: { snapshot_id: 's1', elements: ELEMENTS },
+      capture_id: 'c1',
+      screenshot_width: 250,
+      screenshot_height: 458,
+      screenshot_mime_type: 'image/png',
+      screenshot_png_b64: png.toString('base64'),
+    },
+  })
+
+  const snap = await snapshot({
+    driver,
+    lease: FULL_LEASE,
+    target: target(),
+    detail: 'full',
+    media,
+  })
+
+  assert.equal(snap.snapshotId, 's1')
+  assert.equal(snap.captureId, 'c1')
+  assert.deepEqual(snap.image, { path: media.saves[0].path, width: 250, height: 458 })
+  // The structured block stays authoritative for elements.
+  assert.equal(snap.elements[0].name, '晚间天气')
+  assert.deepEqual(media.saves[0].buffer, png)
+})
+
 test('full screenshot:false is an explicit opt-out', async (t) => {
   const root = await tempRoot(t)
   const driver = fakeDriver({ image: pngFixture(1280, 800) })

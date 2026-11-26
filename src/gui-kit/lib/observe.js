@@ -71,6 +71,29 @@ const STATE_KEYS = [
   'screenshot', 'image', 'error_code', 'errorCode', 'code', 'error',
 ]
 
+/**
+ * Capture/screenshot metadata the real 0.55.0 driver keeps on the *top-level*
+ * tool result while `elements`/`snapshot_id` live in `structuredContent`.
+ * These are filled into the selected payload only when it lacks the key.
+ */
+const CAPTURE_FIELDS = [
+  'capture_id', 'captureId',
+  'screenshot_width', 'screenshot_height', 'screenshot_mime_type',
+  'screenshot_png_b64', 'screenshot_base64', 'image_base64',
+  'truncated', 'elements_truncated', 'is_truncated', 'elements_complete',
+]
+
+/** Fill keys the selected payload does not already define. */
+function mergeCaptureFields(target, source) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return target
+  for (const key of CAPTURE_FIELDS) {
+    if (target[key] === undefined && source[key] !== undefined) {
+      target[key] = source[key]
+    }
+  }
+  return target
+}
+
 function asString(value) {
   if (typeof value === 'string') return value
   if (value === undefined || value === null) return ''
@@ -231,19 +254,34 @@ function stateCandidate(value) {
  * Pull the structured payload out of an MCP tool result. Prefer the block that
  * actually carries `elements`/`snapshot_id` (or display/error fields) rather
  * than whichever text block happens to come first.
+ *
+ * Driver 0.55.0 splits the response: `structuredContent` has
+ * `elements`/`snapshot_id`, while `capture_id` and the screenshot metadata are
+ * top-level. The selected block stays authoritative for `elements` and
+ * `snapshot_id`; missing capture fields are filled from the bare result and
+ * parsed text blocks.
  */
 function stateOf(result) {
   if (!result || typeof result !== 'object') return {}
 
-  const fromStructured = stateCandidate(result.structuredContent)
-  if (fromStructured) return fromStructured
-
-  for (const value of parsedTextBlocks(result)) {
-    const candidate = stateCandidate(value)
-    if (candidate) return candidate
+  let selected = stateCandidate(result.structuredContent)
+  if (!selected) {
+    for (const value of parsedTextBlocks(result)) {
+      const candidate = stateCandidate(value)
+      if (candidate) {
+        selected = candidate
+        break
+      }
+    }
   }
+  if (!selected) selected = stateCandidate(result)
+  if (!selected) return {}
 
-  return stateCandidate(result) ?? {}
+  // Shallow copy so merging never mutates the driver payload / cached object.
+  const merged = { ...selected }
+  mergeCaptureFields(merged, result)
+  for (const value of parsedTextBlocks(result)) mergeCaptureFields(merged, value)
+  return merged
 }
 
 function firstString(...values) {
@@ -332,6 +370,7 @@ function imageBlockOf(result) {
 function imageBufferOf(result, state) {
   return imageBlockOf(result)
     ?? decodeBase64(state.image_base64)
+    ?? decodeBase64(state.screenshot_png_b64)
     ?? decodeBase64(state.screenshot_base64)
     ?? decodeBase64(state.image?.data)
     ?? decodeBase64(state.screenshot?.data)
