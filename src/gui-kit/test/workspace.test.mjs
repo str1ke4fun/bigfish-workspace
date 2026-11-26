@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 
 import { createCapabilities, isInputCapability } from '../lib/capabilities.js'
 import { DRIVER_TOOLS } from '../lib/driver.js'
@@ -459,6 +460,7 @@ test('openBrowser rejects an unknown display before any driver traffic', async (
 test('sessions and recording forward to the driver', async () => {
   const driver = fakeDriver()
   const lease = wsLease()
+  const recordingDir = process.cwd()
 
   assert.deepEqual(
     await sessionStart({ driver, lease, label: 'run-1' }),
@@ -469,8 +471,8 @@ test('sessions and recording forward to the driver', async () => {
     { ok: true, session: 'run-1' },
   )
   assert.deepEqual(
-    await recordStart({ driver, lease, outputDir: 'C:\\rec' }),
-    { ok: true, outputDir: 'C:\\rec' },
+    await recordStart({ driver, lease, directory: recordingDir }),
+    { ok: true, directory: recordingDir },
   )
   assert.deepEqual(
     await recordStop({ driver, lease, label: 'run-1' }),
@@ -479,26 +481,69 @@ test('sessions and recording forward to the driver', async () => {
 
   assert.deepEqual(callsOf(driver, 'start_session')[0].args, { session: 'run-1' })
   assert.deepEqual(callsOf(driver, 'end_session')[0].args, { session: 'run-1' })
-  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, { output_dir: 'C:\\rec' })
+  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {
+    output_dir: recordingDir,
+  })
   assert.deepEqual(callsOf(driver, 'stop_recording')[0].args, { session: 'run-1' })
 })
 
-test('recordStart omits output_dir by default and validates a supplied path', async () => {
+test('recordStart requires an explicit existing absolute directory', async () => {
   const driver = fakeDriver()
   const lease = wsLease()
 
-  assert.deepEqual(await recordStart({ driver, lease }), { ok: true })
-  // No synthesized Linux/home path reaches a possibly Windows driver.
-  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {})
-
-  for (const outputDir of ['', 'relative/dir', 7]) {
+  // Missing/null/empty/relative/non-string never reach the driver.
+  for (const directory of [undefined, null, '', '   ', 'relative/dir', 7]) {
     await assert.rejects(
-      () => recordStart({ driver, lease, outputDir }),
+      () => recordStart({ driver, lease, directory }),
       (err) => err.code === 'BAD_ARGS',
-      String(outputDir),
+      String(directory),
     )
   }
-  assert.equal(callsOf(driver, 'start_recording').length, 1)
+  await assert.rejects(
+    () => recordStart({
+      driver,
+      lease,
+      directory: join(process.cwd(), 'no-such-dir-for-record-test'),
+    }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  // An existing file is not a valid output directory.
+  await assert.rejects(
+    () => recordStart({
+      driver,
+      lease,
+      directory: join(process.cwd(), 'package.json'),
+    }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.equal(callsOf(driver, 'start_recording').length, 0)
+})
+
+test('recordStart accepts a Windows-drive directory and forwards it unchanged', async () => {
+  const driver = fakeDriver()
+  const lease = wsLease()
+  const checked = []
+  const expectedHost = process.platform === 'win32'
+    ? 'C:\\recordings\\run-1'
+    : '/mnt/c/recordings/run-1'
+
+  const out = await recordStart({
+    driver,
+    lease,
+    directory: 'C:\\recordings\\run-1',
+    statFile: async (path) => {
+      checked.push(path)
+      return { isDirectory: () => true }
+    },
+  })
+
+  // The local existence check uses the host mapping; the driver sees the
+  // original Windows path.
+  assert.deepEqual(checked, [expectedHost])
+  assert.deepEqual(out, { ok: true, directory: 'C:\\recordings\\run-1' })
+  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {
+    output_dir: 'C:\\recordings\\run-1',
+  })
 })
 
 test('session end/record stop without a label end the implicit session', async () => {
@@ -601,9 +646,11 @@ test('workspace/session capability names are registered and classified', async (
 
   await map.get('session.start')({ label: 's1' }, lease)
   await map.get('session.end')({ label: 's1' }, lease)
-  await map.get('record.start')({ output_dir: 'C:\\rec2' }, lease)
+  await map.get('record.start')({ output_dir: process.cwd() }, lease)
   await map.get('record.stop')({ label: 's1' }, lease)
-  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, { output_dir: 'C:\\rec2' })
+  assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {
+    output_dir: process.cwd(),
+  })
 
   assert.equal((await map.get('workspace.close')({ target: launched.target }, lease)).ok, true)
 })

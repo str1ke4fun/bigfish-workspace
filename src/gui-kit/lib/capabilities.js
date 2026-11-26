@@ -329,7 +329,7 @@ export function createCapabilities({
   map.set('record.start', async (args = {}, lease) => recordStart({
     driver,
     lease,
-    outputDir: aliasArg(args, 'outputDir', 'output_dir'),
+    directory: aliasArg(args, 'directory', 'output_dir'),
   }))
 
   map.set('record.stop', async (args = {}, lease) => recordStop({

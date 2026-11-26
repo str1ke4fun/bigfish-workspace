@@ -19,9 +19,9 @@
  *   - `openBrowser` composes `prepareBrowser` (isolated_new/isolated_named)
  *     with `place` on the chosen display and returns the tab target.
  *   - sessions and recording forward to `start_session` / `end_session` /
- *     `start_recording` / `stop_recording`. Recording does not synthesize an
- *     output path: the driver chooses its own default unless the caller passes
- *     one explicitly.
+ *     `start_recording` / `stop_recording`. Recording requires an explicit
+ *     driver-side directory validated like upload/download; the driver's
+ *     `start_recording` requires `output_dir`, so it is never omitted.
  *
  * Ownership is per lease and in memory (`Map<leaseId, Set<targetKey>>`). The
  * service calls `releaseOwned(leaseId)` when a lease is revoked or expires, so
@@ -38,6 +38,7 @@
  * driver call and are not target-locked.
  */
 
+import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 
 import { CODES, GuiError } from './errors.js'
@@ -45,10 +46,8 @@ import { isAppAllowed } from './policy.js'
 import { findWindowTarget, normalizeWindow, targetKey } from './targets.js'
 import { prepareBrowser } from './web.js'
 
-/** `C:\...` / `C:/...` is absolute from the driver's Windows perspective. */
-const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/
-/** `~`, `~/...` and `~\...` are driver-relative to the driver user's home. */
-const HOME_RELATIVE_RE = /^~([\\/]|$)/
+/** `C:\...` / `C:/...`: absolute from the driver's Windows perspective. */
+const WINDOWS_DRIVE_RE = /^([A-Za-z]):[\\/](.*)$/
 
 /** leaseId -> Set<targetKey> for windows/tabs this lease launched or bound. */
 const ownedByLease = new Map()
@@ -147,21 +146,51 @@ function resolveFrame({ display, x, y, width, height }) {
 }
 
 /**
- * A caller-supplied recording output directory. Returns '' when the caller
- * passed none, so `start_recording` is called without `output_dir` and the
- * driver uses its own default. A supplied path is driver-side (the driver may
- * be a Windows process), so it must be absolute or `~`-rooted.
+ * The driver is a Windows process while this module may run in WSL. A path is
+ * driver-absolute when it is POSIX-absolute or a Windows drive path. A Windows
+ * drive path is checked at `/mnt/<drive>/...` on the host; the original path is
+ * always what gets forwarded to the driver. Mirrors `webUpload`/`webDownload`.
  */
-function resolveRecordingDir(value) {
-  if (value === undefined || value === null) return ''
-  if (typeof value !== 'string' || !value.trim()) {
-    bad('record.start requires a non-empty outputDir')
+function isDriverAbsolute(path) {
+  return isAbsolute(path) || WINDOWS_DRIVE_RE.test(path)
+}
+
+function hostPathFor(path) {
+  if (isAbsolute(path)) return path
+  const match = WINDOWS_DRIVE_RE.exec(path)
+  if (!match) return path
+  if (process.platform === 'win32') return path
+  return `/mnt/${match[1].toLowerCase()}/${match[2].replace(/\\/g, '/')}`
+}
+
+/**
+ * A required, existing recording output directory. Same form and host-mapping
+ * rules as upload/download: absolute POSIX or Windows-drive, checked through
+ * the host mapping, and must already be a directory. The driver requires
+ * `output_dir`, so gui-kit never invents or omits one.
+ *
+ * `hostPath`/`statFile` are injectable for tests; production uses the WSL drive
+ * mapping and the real filesystem.
+ */
+async function requireRecordingDirectory(
+  directory,
+  { hostPath = hostPathFor, statFile = stat } = {},
+) {
+  if (typeof directory !== 'string' || !directory.trim()) {
+    bad('record.start requires a directory')
   }
-  const dir = value.trim()
-  if (!(HOME_RELATIVE_RE.test(dir) || isAbsolute(dir) || WINDOWS_DRIVE_RE.test(dir))) {
-    bad('outputDir must be absolute or ~-rooted')
+  const path = directory.trim()
+  if (!isDriverAbsolute(path)) {
+    bad('record.start directory must be absolute')
   }
-  return dir
+  let info
+  try {
+    info = await statFile(hostPath(path))
+  } catch {
+    bad('record.start directory does not exist')
+  }
+  if (!info.isDirectory()) bad('record.start directory is not a directory')
+  return path
 }
 
 // ---------------------------------------------------------------------------
@@ -665,25 +694,35 @@ export async function sessionEnd({ driver, lease, label } = {}) {
 /**
  * Start trajectory recording for the calling session.
  *
- * `output_dir` is driver-side (the driver may be a Windows process). When the
- * caller passes one it must be absolute or `~`-rooted and is forwarded as-is.
- * When omitted, no path is sent: the driver uses its own default. gui-kit never
- * synthesizes a Linux absolute path for a Windows driver. The optional `target`
- * from the spec is not used: `start_recording` is session-wide, not
+ * `start_recording` requires `output_dir`, so the caller must pass an explicit
+ * `directory`. It is driver-side (the driver may be a Windows process) and is
+ * validated like upload/download: absolute POSIX or Windows-drive form, host
+ * mapped for the existence check, and already a directory. A missing,
+ * relative, nonexistent or non-directory path is `BAD_ARGS` before any driver
+ * traffic. The original path is forwarded as `output_dir`. The optional
+ * `target` from the spec is not used: `start_recording` is session-wide, not
  * target-scoped.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} options.lease
- * @param {string} [options.outputDir] Absolute or ~-rooted driver-side directory.
- * @returns {Promise<{ ok: true, outputDir?: string }>}
+ * @param {string} options.directory Absolute POSIX or Windows-drive directory.
+ * @param {(path: string) => string} [options.hostPath] Windows->WSL mapper (tests).
+ * @param {(path: string) => Promise<object>} [options.statFile] Filesystem stat (tests).
+ * @returns {Promise<{ ok: true, directory: string }>}
  */
-export async function recordStart({ driver, lease, outputDir } = {}) {
+export async function recordStart({
+  driver,
+  lease,
+  directory,
+  hostPath,
+  statFile,
+} = {}) {
   requireDriver(driver, 'record.start')
   assertLease(lease)
-  const dir = resolveRecordingDir(outputDir)
-  await callTool(driver, 'start_recording', dir ? { output_dir: dir } : {}, 'INTERNAL')
-  return dir ? { ok: true, outputDir: dir } : { ok: true }
+  const dir = await requireRecordingDirectory(directory, { hostPath, statFile })
+  await callTool(driver, 'start_recording', { output_dir: dir }, 'INTERNAL')
+  return { ok: true, directory: dir }
 }
 
 /**
