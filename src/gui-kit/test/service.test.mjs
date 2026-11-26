@@ -37,7 +37,15 @@ function tick() {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function fakeDriver({ failStart = false, failCall = null, clickGate = null, onClick = null, startGate = null } = {}) {
+function fakeDriver({
+  failStart = false,
+  failCall = null,
+  clickGate = null,
+  onClick = null,
+  startGate = null,
+  launchResult = null,
+  frameResult = null,
+} = {}) {
   let connected = false
   const calls = []
   const driver = {
@@ -58,6 +66,7 @@ function fakeDriver({ failStart = false, failCall = null, clickGate = null, onCl
         case 'list_windows':
           return { structuredContent: { windows: [WINDOW] } }
         case 'launch_app':
+          if (launchResult) return launchResult
           return {
             structuredContent: {
               pid: WINDOW.pid,
@@ -66,6 +75,9 @@ function fakeDriver({ failStart = false, failCall = null, clickGate = null, onCl
               windows: [WINDOW],
             },
           }
+        case 'set_window_frame':
+          if (frameResult) return frameResult
+          return { structuredContent: { ok: true } }
         case 'get_window_state':
           return {
             structuredContent: {
@@ -347,6 +359,83 @@ test('disposing the service releases workspace ownership', async (t) => {
 
   svc.dispose()
   assert.equal(ownsTarget(lease.id, out.target), false)
+})
+
+test('a workspace launch timeout does not invalidate leases', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver({
+    launchResult: { isError: true, structuredContent: { error_code: 'launch_timeout' } },
+  })
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  await assert.rejects(
+    () => svc.call('workspace.launch', { app: 'Code' }, secret),
+    (err) => err instanceof GuiError && err.code === 'WEB_NOT_READY',
+  )
+  assert.equal(svc.status().leases.active, 1)
+  assert.equal(svc.status().driver.connected, true)
+})
+
+test('a set_window_frame timeout does not invalidate leases', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver({
+    frameResult: { isError: true, structuredContent: { error_code: 'timeout' } },
+  })
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  const out = await svc.call('workspace.launch', { app: 'Code' }, secret)
+  await assert.rejects(
+    () => svc.call('workspace.place', {
+      target: out.target,
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    }, secret),
+    (err) => err instanceof GuiError && err.code === 'CAPTURE_INVALID',
+  )
+  assert.equal(svc.status().leases.active, 1)
+  assert.equal(svc.status().driver.connected, true)
+})
+
+test('revoking a lease stops the recording it owns', async (t) => {
+  const root = tempRoot(t)
+  const driver = fakeDriver()
+  const svc = createService({ root, config: { port: 0 }, driverFactory: () => driver })
+  t.after(() => svc.dispose())
+
+  const { lease, secret } = await svc.mintLease(MANAGED)
+  await svc.call('record.start', { directory: process.cwd() }, secret)
+
+  assert.equal(svc.revokeLease(lease.id), true)
+  assert.equal(driver.calls.some((call) => call.tool === 'stop_recording'), true)
+})
+
+test('expiry releases workspace ownership and stops the recording', async (t) => {
+  const root = tempRoot(t)
+  let clock = 1000
+  const driver = fakeDriver()
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    now: () => clock,
+    driverFactory: () => driver,
+  })
+  t.after(() => svc.dispose())
+
+  const { lease, secret } = await svc.mintLease({ ...MANAGED, ttlMs: 1000 })
+  const out = await svc.call('workspace.launch', { app: 'Code' }, secret)
+  await svc.call('record.start', { directory: process.cwd() }, secret)
+  assert.equal(ownsTarget(lease.id, out.target), true)
+
+  clock += 1001
+  svc.status()
+  assert.equal(ownsTarget(lease.id, out.target), false)
+  assert.equal(driver.calls.some((call) => call.tool === 'stop_recording'), true)
 })
 
 test('two simultaneous first leases share one driver start', async (t) => {

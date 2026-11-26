@@ -17,6 +17,7 @@ import {
   releaseOwned,
   sessionEnd,
   sessionStart,
+  takeRecordingOwner,
 } from '../lib/workspace.js'
 
 const ALLOWED = 'https://app.example.com/dashboard'
@@ -88,6 +89,8 @@ function fakeDriver({
   windows = [CODE],
   launchWindows = [CODE],
   launchPid = 42,
+  launchResult = null,
+  setFrame = null,
   prepare = PREPARE,
   state = BROWSER_STATE,
 } = {}) {
@@ -105,6 +108,7 @@ function fakeDriver({
           return { structuredContent: { windows: rows } }
         }
         case 'launch_app':
+          if (launchResult) return clone(launchResult)
           return {
             structuredContent: {
               pid: launchPid,
@@ -114,6 +118,7 @@ function fakeDriver({
             },
           }
         case 'set_window_frame':
+          if (setFrame) return clone(setFrame)
           return { structuredContent: { ok: true, ...clone(args) } }
         case 'bring_to_front':
           return {
@@ -203,6 +208,42 @@ test('launch resolves the window through list_windows when no window is reported
   assert.equal(targetKey(out.target), 'w:42:55')
   const list = callsOf(driver, 'list_windows').at(-1)
   assert.deepEqual(list.args, { pid: 42 })
+})
+
+test('launch without a launched pid never claims an unrelated window', async () => {
+  // The payload has a window row but no pid: its identity is ambiguous.
+  const driver = fakeDriver({ windows: [CODE], launchWindows: [CODE], launchPid: 0 })
+  const lease = wsLease()
+
+  await assert.rejects(
+    () => launch({ driver, lease, app: 'Code' }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+  assert.equal(ownsTarget(lease.id, { kind: 'window', pid: 42, windowId: 55 }), false)
+  assert.equal(callsOf(driver, 'set_window_frame').length, 0)
+})
+
+test('a launch timeout is a non-fatal WEB_NOT_READY, not DRIVER_EXIT', async () => {
+  const driver = fakeDriver({
+    launchResult: { isError: true, structuredContent: { error_code: 'launch_timeout' } },
+  })
+  await assert.rejects(
+    () => launch({ driver, lease: wsLease(), app: 'Code' }),
+    (err) => err.code === 'WEB_NOT_READY' && err.code !== 'DRIVER_EXIT',
+  )
+})
+
+test('revoked and expired leases use the shared id vocabulary', async () => {
+  const driver = fakeDriver()
+  await assert.rejects(
+    () => launch({ driver, lease: wsLease({ revokedReason: 'revoked' }), app: 'Code' }),
+    (err) => err.code === 'LEASE_REQUIRED',
+  )
+  await assert.rejects(
+    () => launch({ driver, lease: wsLease({ revokedReason: 'expired' }), app: 'Code' }),
+    (err) => err.code === 'LEASE_EXPIRED',
+  )
+  assert.equal(driver.calls.length, 0)
 })
 
 test('launch validates app, args and minimize before driver traffic', async () => {
@@ -321,6 +362,42 @@ test('place re-checks the lease app allowlist before moving the window', async (
   assert.equal(callsOf(driver, 'set_window_frame').length, 0)
 })
 
+test('a set_window_frame timeout is non-fatal and not DRIVER_EXIT', async () => {
+  const driver = fakeDriver({
+    setFrame: { isError: true, structuredContent: { error_code: 'timeout' } },
+  })
+  await assert.rejects(
+    () => place({
+      driver,
+      lease: wsLease(),
+      target: { kind: 'window', pid: 42, windowId: 55 },
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    }),
+    (err) => err.code === 'CAPTURE_INVALID' && err.code !== 'DRIVER_EXIT',
+  )
+})
+
+test('a structured not_found token maps to TARGET_GONE before known codes', async () => {
+  const driver = fakeDriver({
+    setFrame: { isError: true, structuredContent: { error_code: 'not_found' } },
+  })
+  await assert.rejects(
+    () => place({
+      driver,
+      lease: wsLease(),
+      target: { kind: 'window', pid: 42, windowId: 55 },
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600,
+    }),
+    (err) => err.code === 'TARGET_GONE' && err.code !== 'NOT_FOUND',
+  )
+})
+
 /* --------------------------------------------------------------------- focus */
 
 test('focus is exclusive-only and never touches the driver otherwise', async () => {
@@ -371,6 +448,37 @@ test('close rejects a display target instead of treating it as owned', async () 
   await assert.rejects(
     () => close({ driver, lease, target: { kind: 'display', id: 'primary' } }),
     (err) => err.code === 'CAPTURE_INVALID',
+  )
+})
+
+test('close rejects malformed targets', async () => {
+  const driver = fakeDriver()
+  const lease = wsLease()
+
+  for (const target of [null, {}, { kind: 'bogus' }, { kind: 'window' }]) {
+    await assert.rejects(
+      () => close({ driver, lease, target }),
+      (err) => err.code === 'CAPTURE_INVALID',
+      JSON.stringify(target),
+    )
+  }
+  assert.equal(driver.calls.length, 0)
+})
+
+test('close reports the ownership-only limitation', async () => {
+  const driver = fakeDriver()
+  const lease = wsLease()
+  const out = await launch({ driver, lease, app: 'Code' })
+
+  assert.deepEqual(await close({ driver, lease, target: out.target }), {
+    ok: true,
+    closed: false,
+    limited: 'window_close_unavailable',
+  })
+  // A second close has nothing left to release.
+  await assert.rejects(
+    () => close({ driver, lease, target: out.target }),
+    (err) => err.code === 'TARGET_GONE',
   )
 })
 
@@ -426,7 +534,11 @@ test('openBrowser composes prepareBrowser and place on the chosen display', asyn
 
   // Both the tab and the browser window are owned; either can be closed.
   assert.equal(ownsTarget(lease.id, out.target), true)
-  assert.equal((await close({ driver, lease, target: out.target })).ok, true)
+  assert.deepEqual(await close({ driver, lease, target: out.target }), {
+    ok: true,
+    closed: false,
+    limited: 'tab_close_unavailable',
+  })
 })
 
 test('openBrowser without a display prepares the tab but does not move the window', async () => {
@@ -453,6 +565,81 @@ test('openBrowser rejects an unknown display before any driver traffic', async (
     (err) => err.code === 'BAD_ARGS',
   )
   assert.equal(driver.calls.length, 0)
+})
+
+test('openBrowser unwinds ownership when placement fails', async () => {
+  const driver = fakeDriver({
+    windows: [BROWSER_WIN],
+    setFrame: { isError: true, structuredContent: { error_code: 'target_gone' } },
+  })
+  const lease = wsLease()
+  const tab = { kind: 'tab', browserPid: 4242, targetId: 'T-1', tabId: 'tab-9' }
+  const win = { kind: 'window', pid: 4242, windowId: 77 }
+
+  await assert.rejects(
+    () => openBrowser({
+      driver,
+      lease,
+      mode: 'isolated_named',
+      name: 'saas',
+      display: 'primary',
+    }),
+    (err) => err.code === 'TARGET_GONE',
+  )
+  assert.equal(ownsTarget(lease.id, tab), false)
+  assert.equal(ownsTarget(lease.id, win), false)
+})
+
+test('openBrowser unwinds tab ownership when the window cannot be resolved', async () => {
+  const driver = fakeDriver({ windows: [] })
+  const lease = wsLease()
+  const tab = { kind: 'tab', browserPid: 4242, targetId: 'T-1', tabId: 'tab-9' }
+
+  await assert.rejects(
+    () => openBrowser({
+      driver,
+      lease,
+      mode: 'isolated_named',
+      name: 'saas',
+      display: 'primary',
+    }),
+    (err) => err.code === 'TARGET_GONE',
+  )
+  assert.equal(ownsTarget(lease.id, tab), false)
+})
+
+test('openBrowser keeps pre-existing ownership when a repeat placement fails', async () => {
+  const tab = { kind: 'tab', browserPid: 4242, targetId: 'T-1', tabId: 'tab-9' }
+  const win = { kind: 'window', pid: 4242, windowId: 77 }
+  const lease = wsLease()
+
+  // First call owns the tab and window.
+  await openBrowser({
+    driver: fakeDriver({ windows: [BROWSER_WIN] }),
+    lease,
+    mode: 'isolated_named',
+    name: 'saas',
+    display: 'primary',
+  })
+  assert.equal(ownsTarget(lease.id, tab), true)
+  assert.equal(ownsTarget(lease.id, win), true)
+
+  // A repeat call that fails must not unwind ownership added by the first.
+  await assert.rejects(
+    () => openBrowser({
+      driver: fakeDriver({
+        windows: [BROWSER_WIN],
+        setFrame: { isError: true, structuredContent: { error_code: 'target_gone' } },
+      }),
+      lease,
+      mode: 'isolated_named',
+      name: 'saas',
+      display: 'primary',
+    }),
+    (err) => err.code === 'TARGET_GONE',
+  )
+  assert.equal(ownsTarget(lease.id, tab), true)
+  assert.equal(ownsTarget(lease.id, win), true)
 })
 
 /* ------------------------------------------------------------- sessions/record */
@@ -544,6 +731,68 @@ test('recordStart accepts a Windows-drive directory and forwards it unchanged', 
   assert.deepEqual(callsOf(driver, 'start_recording')[0].args, {
     output_dir: 'C:\\recordings\\run-1',
   })
+  await recordStop({ driver, lease })
+})
+
+test('only one lease owns the recording at a time', async (t) => {
+  const driver = fakeDriver()
+  const first = wsLease()
+  const second = wsLease()
+  const directory = process.cwd()
+  // Clear module state even if an assertion fails mid-test.
+  t.after(() => {
+    takeRecordingOwner(first.id)
+    takeRecordingOwner(second.id)
+  })
+
+  await recordStart({ driver, lease: first, directory })
+  await assert.rejects(
+    () => recordStart({ driver, lease: second, directory }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+  // The second lease must not be able to stop the first lease's recording.
+  await assert.rejects(
+    () => recordStop({ driver, lease: second }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+  assert.equal(callsOf(driver, 'stop_recording').length, 0)
+
+  await recordStop({ driver, lease: first })
+  await recordStart({ driver, lease: second, directory })
+  await recordStop({ driver, lease: second })
+})
+
+test('concurrent recordStart from two leases yields one owner', async () => {
+  const driver = fakeDriver()
+  const first = wsLease()
+  const second = wsLease()
+  const directory = process.cwd()
+
+  const results = await Promise.allSettled([
+    recordStart({ driver, lease: first, directory }),
+    recordStart({ driver, lease: second, directory }),
+  ])
+  const rejected = results.filter((result) => result.status === 'rejected')
+  assert.equal(rejected.length, 1)
+  assert.equal(rejected[0].reason.code, 'TARGET_BUSY')
+
+  takeRecordingOwner(first.id)
+  takeRecordingOwner(second.id)
+})
+
+test('takeRecordingOwner hands the recording back for service cleanup', async () => {
+  const driver = fakeDriver()
+  const lease = wsLease()
+  const directory = process.cwd()
+
+  await recordStart({ driver, lease, directory })
+  assert.deepEqual(takeRecordingOwner(lease.id), { leaseId: lease.id, label: '' })
+  assert.equal(takeRecordingOwner(lease.id), null)
+
+  // Ownership is released, so a different lease may start now.
+  const other = wsLease()
+  await recordStart({ driver, lease: other, directory })
+  await recordStop({ driver, lease: other })
 })
 
 test('session end/record stop without a label end the implicit session', async () => {

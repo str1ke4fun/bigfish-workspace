@@ -30,7 +30,7 @@ import { GuiError } from './errors.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
-import { releaseOwned } from './workspace.js'
+import { releaseOwned, takeRecordingOwner } from './workspace.js'
 
 const DRIVER_FAILURES = new Set(['DRIVER_EXIT', 'DRIVER_TOOLS_MISSING'])
 
@@ -114,6 +114,26 @@ export function createService({
   let boundPort = null
   let disposed = false
 
+  /**
+   * Stop a recording owned by this lease. Lease hooks are synchronous, so the
+   * driver call is fire-and-forget; the owner is cleared immediately so a later
+   * lease can start a new recording. Connection teardown also stops recording,
+   * so a failure here is not fatal.
+   */
+  function stopRecordingForLease(leaseId) {
+    const owner = takeRecordingOwner(leaseId)
+    if (!owner) return
+    const active = driver
+    if (!active || typeof active.call !== 'function') return
+    try {
+      const args = owner.label ? { session: owner.label } : {}
+      const pending = active.call('stop_recording', args)
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch {
+      // Best effort; the child/browser connection teardown handles recording.
+    }
+  }
+
   /** A lease ended: drop its claims, workspace ownership and stop an idle driver. */
   function onLeaseEnd(lease) {
     try {
@@ -125,6 +145,11 @@ export function createService({
       releaseOwned(lease.id)
     } catch {
       // Ownership cleanup is best effort; it must never break revocation.
+    }
+    try {
+      stopRecordingForLease(lease.id)
+    } catch {
+      // Recording cleanup is best effort; it must never break revocation.
     }
     maybeStopDriver()
   }
@@ -468,6 +493,11 @@ export function createService({
     } catch {
       // Never break the control call.
     }
+    try {
+      stopRecordingForLease(id)
+    } catch {
+      // Never break the control call.
+    }
     maybeStopDriver()
     return revoked
   }
@@ -527,6 +557,13 @@ export function createService({
     if (disposed) return
     disposed = true
     const current = driver
+    // Stop recordings while the driver connection is still alive. The calls are
+    // fire-and-forget; connection teardown also stops recording.
+    try {
+      for (const lease of leases.list()) stopRecordingForLease(lease.id)
+    } catch {
+      // Shutdown cleanup is best effort.
+    }
     driver = null
     capabilities = null
     if (current) {

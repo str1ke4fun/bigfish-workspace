@@ -21,7 +21,8 @@
  *   - sessions and recording forward to `start_session` / `end_session` /
  *     `start_recording` / `stop_recording`. Recording requires an explicit
  *     driver-side directory validated like upload/download; the driver's
- *     `start_recording` requires `output_dir`, so it is never omitted.
+ *     `start_recording` requires `output_dir`, so it is never omitted. One
+ *     lease owns the recording at a time; the service stops it on lease end.
  *
  * Ownership is per lease and in memory (`Map<leaseId, Set<targetKey>>`). The
  * service calls `releaseOwned(leaseId)` when a lease is revoked or expires, so
@@ -68,8 +69,14 @@ function assertLease(lease) {
   if (!lease || typeof lease !== 'object' || typeof lease.id !== 'string' || !lease.id.trim()) {
     throw new GuiError('LEASE_REQUIRED', 'workspace action requires a lease')
   }
+  // Match the service vocabulary: revoked leases are `LEASE_REQUIRED`,
+  // expired leases are `LEASE_EXPIRED`. The lease store sets `revokedReason`
+  // on both transitions; expiry timing itself stays the service's authority.
+  if (lease.revokedReason === 'expired') {
+    throw new GuiError('LEASE_EXPIRED', 'lease has expired')
+  }
   if (lease.revokedReason) {
-    throw new GuiError('LEASE_EXPIRED', 'lease has been revoked')
+    throw new GuiError('LEASE_REQUIRED', 'lease has been revoked')
   }
 }
 
@@ -240,12 +247,15 @@ function windowsFromResult(result) {
 }
 
 /**
- * Pick one window out of a `launch_app` payload. The driver returns a `windows`
- * array in the same shape `list_windows` uses; a single `window` object or a
- * bare row is also accepted for older transports. Prefer the launched pid,
- * then an on-screen restored window.
+ * Pick the launched window out of a `launch_app` payload. The driver returns a
+ * `windows` array in the same shape `list_windows` uses; a single `window`
+ * object or a bare row is also accepted for older transports.
+ *
+ * A launched pid is required: without it the payload is ambiguous and this
+ * returns null rather than claiming an unrelated on-screen window.
  */
 function windowTargetOf(payload, preferredPid = 0) {
+  if (!preferredPid) return null
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
   let rows = []
   if (Array.isArray(payload.windows)) rows = payload.windows
@@ -258,12 +268,11 @@ function windowTargetOf(payload, preferredPid = 0) {
     if (!window.pid || isMissing(window.windowId)) continue
     candidates.push(window)
   }
-  if (candidates.length === 0) return null
-  if (preferredPid) {
-    const match = candidates.find((window) => Number(window.pid) === Number(preferredPid))
-    if (match) return match
-  }
-  return candidates.find((window) => window.onScreen && !window.minimized) ?? candidates[0]
+  const matches = candidates.filter(
+    (window) => Number(window.pid) === Number(preferredPid),
+  )
+  if (matches.length === 0) return null
+  return matches.find((window) => window.onScreen && !window.minimized) ?? matches[0]
 }
 
 /** One window of the requested pid from a `list_windows` result. */
@@ -325,26 +334,38 @@ function errorCodeOf(result) {
 }
 
 /**
- * Map a driver failure onto the gui-kit vocabulary. Known codes pass through,
- * window/target failures become `TARGET_GONE`, argument failures `BAD_ARGS`,
- * and structured transport failures `DRIVER_EXIT`. Anything else falls back to
- * the caller's action-level code so an ordinary launch/frame failure never
- * masquerades as a driver death (which would invalidate every lease).
+ * Map a driver failure onto the gui-kit vocabulary. Explicit transport tokens
+ * may become `DRIVER_EXIT`; every other failure is action-level so it cannot
+ * make the service revoke healthy leases. Target/argument vetoes run before
+ * the known-code passthrough, so `not_found` becomes `TARGET_GONE` rather than
+ * `NOT_FOUND`. Launch and frame timeouts are non-fatal.
  */
 function mappedError(code, tool, fallback, { structured = true } = {}) {
   const text = String(code ?? '').trim().toLowerCase()
   const message = `driver ${tool} failed`
-  const known = text ? CODES[text.toUpperCase()] : null
-  if (known) return new GuiError(text.toUpperCase(), message)
+
+  // Only an explicit transport token is proof of a dead/unreachable driver.
+  // `socket` and `closed` alone are not; an unstructured text token never is.
+  if (/(driver_exit|driver_not_connected|driver_not_found|econnreset|econnrefused|epipe)/.test(text)) {
+    return structured
+      ? new GuiError('DRIVER_EXIT', message, { retryable: true })
+      : new GuiError(fallback, message)
+  }
   if (/target_gone|window_not_found|no_such_window|window_gone|not_found/.test(text)) {
     return new GuiError('TARGET_GONE', message)
   }
   if (/bad_args|invalid_argument|invalid_args|invalid_request|malformed|missing_argument/.test(text)) {
     return new GuiError('BAD_ARGS', message)
   }
-  if (structured && /(driver_exit|driver_not_connected|driver_not_found|transport|econnreset|econnrefused|epipe|timeout|socket|closed)/.test(text)) {
-    return new GuiError('DRIVER_EXIT', message, { retryable: true })
+  if (/launch_timeout|launch_failed|launch_not_ready|not_ready/.test(text)) {
+    return new GuiError('WEB_NOT_READY', message, { retryable: true })
   }
+  if (/timeout/.test(text)) {
+    return new GuiError('CAPTURE_INVALID', message)
+  }
+
+  const known = text ? CODES[text.toUpperCase()] : null
+  if (known) return new GuiError(text.toUpperCase(), message)
   return new GuiError(fallback, message)
 }
 
@@ -355,8 +376,9 @@ async function callTool(driver, tool, args, fallback = 'INTERNAL') {
     result = await driver.call(tool, args)
   } catch (error) {
     if (error instanceof GuiError) throw error
-    const code = String(error?.code ?? '')
-    if (code) throw mappedError(code, tool, fallback)
+    // A thrown non-GuiError is a transport/lifecycle failure; action-level
+    // failures arrive as `isError` results below. Never downgrade this to an
+    // action error, which would hide a dead child.
     throw new GuiError('DRIVER_EXIT', `driver ${tool} failed`, {
       retryable: true,
       cause: error,
@@ -394,8 +416,25 @@ function rememberOwned(lease, target) {
     owned = new Set()
     ownedByLease.set(leaseId, owned)
   }
+  const added = !owned.has(key)
   owned.add(key)
-  return key
+  return { key, added }
+}
+
+/** Record a target and, only when it is new, queue its key for rollback. */
+function trackNewOwned(lease, target, added) {
+  const entry = rememberOwned(lease, target)
+  if (entry.added) added.push(entry.key)
+  return entry.key
+}
+
+/** Remove one exact key added by this call; used to unwind a failed action. */
+function forgetOwnedKey(leaseId, key) {
+  const owned = ownedByLease.get(String(leaseId))
+  if (!owned) return false
+  const removed = owned.delete(key)
+  if (owned.size === 0) ownedByLease.delete(String(leaseId))
+  return removed
 }
 
 /**
@@ -429,6 +468,31 @@ export function releaseOwned(leaseId) {
 }
 
 // ---------------------------------------------------------------------------
+// Recording ownership
+// ---------------------------------------------------------------------------
+//
+// One driver connection can only sensibly run one trajectory recording. Track
+// which lease started it so another lease cannot stop or replace it, and so a
+// revoked/expired lease can be stopped by the service instead of leaving a
+// recorder running after its owner is gone.
+
+/** @type {{ leaseId: string, label: string } | null} */
+let recordingOwner = null
+
+/**
+ * Remove and return the recording owner if it belongs to this lease. The
+ * service calls this on revoke/expiry and then issues `stop_recording`.
+ * @param {string} leaseId
+ * @returns {{ leaseId: string, label: string } | null}
+ */
+export function takeRecordingOwner(leaseId) {
+  if (!recordingOwner || recordingOwner.leaseId !== leaseId) return null
+  const owner = recordingOwner
+  recordingOwner = null
+  return owner
+}
+
+// ---------------------------------------------------------------------------
 // Workspace actions
 // ---------------------------------------------------------------------------
 
@@ -442,6 +506,10 @@ export function releaseOwned(leaseId) {
  * @param {string[]} [options.args] Extra command-line arguments.
  * @param {boolean} [options.minimize] Launch minimized to the taskbar.
  * @returns {Promise<{ ok: true, target: object }>}
+ * @throws {GuiError} `CAPTURE_INVALID` when the launch succeeds but reports no
+ *   usable window. The app may still be running; no ownership is recorded, so
+ *   the caller can inspect `list_windows` rather than treating it as a vanished
+ *   target.
  */
 export async function launch({ driver, lease, app, args, minimize } = {}) {
   requireDriver(driver, 'launch')
@@ -472,7 +540,10 @@ export async function launch({ driver, lease, app, args, minimize } = {}) {
     window = windowFromList(listed, launchedPid)
   }
   if (!window) {
-    throw new GuiError('TARGET_GONE', 'launch did not report a window')
+    // The app may have launched successfully; there is simply no window to own
+    // or return. CAPTURE_INVALID says "unusable launch result" without implying
+    // the window disappeared.
+    throw new GuiError('CAPTURE_INVALID', 'launch succeeded but reported no window')
   }
 
   rememberOwned(lease, window)
@@ -559,9 +630,16 @@ export async function focus({ driver, lease, target } = {}) {
  * this releases ownership and reports the limitation. A target owned by
  * another lease is `TARGET_GONE`; this never terminates a process.
  *
+ * `driver` is accepted for signature consistency with the other workspace
+ * actions, but no driver close tool is called.
+ *
+ * @param {object} options
+ * @param {{ call(tool: string, args?: object): Promise<unknown> }} [options.driver]
+ * @param {object} options.lease
+ * @param {{ kind: 'window'|'tab', ... }} options.target
  * @returns {Promise<{ ok: true, closed: false, limited: string }>}
  */
-export async function close({ lease, target } = {}) {
+export async function close({ driver, lease, target } = {}) {
   assertLease(lease)
   if (lease.mode === 'observe') {
     throw new GuiError('MODE_DENIED', 'observe leases cannot close targets')
@@ -608,43 +686,51 @@ export async function openBrowser({ driver, lease, mode, name, display } = {}) {
 
   const wantsPlacement = display !== undefined && display !== null
   const origin = wantsPlacement ? displayOrigin(display) : null
+  // Track exactly the keys this call added so a failed prepare/resolve/place
+  // can unwind them instead of leaving permanently owned targets.
+  const added = []
 
-  const prepared = await prepareBrowser({
-    driver,
-    lease,
-    mode,
-    name,
-    allowLaunch: true,
-  })
-  rememberOwned(lease, prepared.target)
-
-  const window = await resolveBrowserWindow(driver, prepared.browserPid)
-  if (window) rememberOwned(lease, window)
-
-  let placed = false
-  if (wantsPlacement) {
-    if (!window) {
-      throw new GuiError('TARGET_GONE', 'browser window is not available for placement')
-    }
-    if (window.bounds.width <= 0 || window.bounds.height <= 0) {
-      throw new GuiError('TARGET_GONE', 'browser window has no usable bounds')
-    }
-    await place({
+  try {
+    const prepared = await prepareBrowser({
       driver,
       lease,
-      target: window,
-      display: 'primary',
-      x: origin.x,
-      y: origin.y,
-      width: window.bounds.width,
-      height: window.bounds.height,
+      mode,
+      name,
+      allowLaunch: true,
     })
-    placed = true
-  }
+    trackNewOwned(lease, prepared.target, added)
 
-  const out = { ok: true, ...prepared, placed }
-  if (window) out.window = window
-  return out
+    const window = await resolveBrowserWindow(driver, prepared.browserPid)
+    if (window) trackNewOwned(lease, window, added)
+
+    let placed = false
+    if (wantsPlacement) {
+      if (!window) {
+        throw new GuiError('TARGET_GONE', 'browser window is not available for placement')
+      }
+      if (window.bounds.width <= 0 || window.bounds.height <= 0) {
+        throw new GuiError('TARGET_GONE', 'browser window has no usable bounds')
+      }
+      await place({
+        driver,
+        lease,
+        target: window,
+        display: 'primary',
+        x: origin.x,
+        y: origin.y,
+        width: window.bounds.width,
+        height: window.bounds.height,
+      })
+      placed = true
+    }
+
+    const out = { ok: true, ...prepared, placed }
+    if (window) out.window = window
+    return out
+  } catch (error) {
+    for (const key of added) forgetOwnedKey(lease.id, key)
+    throw error
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,21 +806,38 @@ export async function recordStart({
 } = {}) {
   requireDriver(driver, 'record.start')
   assertLease(lease)
-  const dir = await requireRecordingDirectory(directory, { hostPath, statFile })
-  await callTool(driver, 'start_recording', { output_dir: dir }, 'INTERNAL')
-  return { ok: true, directory: dir }
+  if (recordingOwner && recordingOwner.leaseId !== lease.id) {
+    throw new GuiError('TARGET_BUSY', 'recording is already owned by another lease')
+  }
+  // Claim synchronously before the first await so two concurrent starts from
+  // different leases cannot both pass the check. Restore on any failure.
+  const previous = recordingOwner
+  recordingOwner = { leaseId: lease.id, label: '' }
+  try {
+    const dir = await requireRecordingDirectory(directory, { hostPath, statFile })
+    await callTool(driver, 'start_recording', { output_dir: dir }, 'INTERNAL')
+    return { ok: true, directory: dir }
+  } catch (error) {
+    if (recordingOwner?.leaseId === lease.id) recordingOwner = previous
+    throw error
+  }
 }
 
 /**
- * Stop trajectory recording. The driver tool is unconditional; without a label
- * it stops the calling connection's recording.
+ * Stop trajectory recording. The driver tool is unconditional, so this refuses
+ * to stop another lease's recording (`TARGET_BUSY`). Without a label it stops
+ * the calling connection's recording.
  * @returns {Promise<{ ok: true, session?: string }>}
  */
 export async function recordStop({ driver, lease, label } = {}) {
   requireDriver(driver, 'record.stop')
   assertLease(lease)
+  if (recordingOwner && recordingOwner.leaseId !== lease.id) {
+    throw new GuiError('TARGET_BUSY', 'recording is owned by another lease')
+  }
   const session = optionalLabel(label)
   const args = session ? { session } : {}
   await callTool(driver, 'stop_recording', args, 'INTERNAL')
+  recordingOwner = null
   return session ? { ok: true, session } : { ok: true }
 }
