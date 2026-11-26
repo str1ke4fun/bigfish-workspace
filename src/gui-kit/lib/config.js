@@ -118,17 +118,63 @@ function readHostCuaExe() {
   }
 }
 
+/** `C:\...` or `C:/...`; drive letter captured separately. */
+const WINDOWS_DRIVE_RE = /^([A-Za-z]):[\\/](.*)$/
+/** `\\server\share` — a Windows network path WSL cannot spawn directly. */
+const UNC_RE = /^\\\\/
+
+/**
+ * Convert a Windows drive path to its WSL mount path on non-Windows hosts.
+ *
+ * gui-kit often runs inside WSL while the registered driver is a Windows
+ * executable (`C:\Users\…\cua-driver.exe`). Spawning that string on Linux
+ * fails, so every resolution source is normalized through this function.
+ *
+ * - POSIX paths are returned unchanged on every platform;
+ * - `win32` returns the path unchanged;
+ * - UNC paths are left unchanged (WSL cannot spawn them without an explicit
+ *   mount/`\\wsl$` translation; callers must provide a mounted path);
+ * - a drive path becomes `/mnt/<lowercase-drive>/<rest with / separators>`.
+ *
+ * @param {string} value
+ * @param {NodeJS.Platform} [platform]
+ * @returns {string}
+ */
+export function toHostDriverPath(value, platform = process.platform) {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  if (platform === 'win32') return text
+  if (UNC_RE.test(text)) return text
+  const match = WINDOWS_DRIVE_RE.exec(text)
+  if (!match) return text
+  const rest = match[2].replace(/\\/g, '/')
+  return `/mnt/${match[1].toLowerCase()}/${rest}`
+}
+
 /**
  * Resolve the driver executable: config -> GUI_KIT_DRIVER_EXE -> legacy
  * `~/.dsh-fish/host-cua.json`. Returns '' when nothing is configured.
- * @param {{ config?: object, env?: object, root?: string }} [options]
+ *
+ * A Windows drive path is converted to `/mnt/<drive>/...` on non-Windows hosts
+ * (WSL), because the resolved string is what `spawn` will execute.
+ *
+ * @param {{ config?: object, env?: object, root?: string,
+ *   platform?: NodeJS.Platform }} [options]
  */
-export function resolveDriverExe({ config = {}, env = process.env } = {}) {
+export function resolveDriverExe({
+  config = {},
+  env = process.env,
+  platform = process.platform,
+} = {}) {
   const configured = config?.driver?.exe
-  if (typeof configured === 'string' && configured.trim()) return configured.trim()
+  if (typeof configured === 'string' && configured.trim()) {
+    return toHostDriverPath(configured, platform)
+  }
 
   const fromEnv = env?.GUI_KIT_DRIVER_EXE
-  if (typeof fromEnv === 'string' && fromEnv.trim()) return fromEnv.trim()
+  if (typeof fromEnv === 'string' && fromEnv.trim()) {
+    return toHostDriverPath(fromEnv, platform)
+  }
 
-  return readHostCuaExe()
+  return toHostDriverPath(readHostCuaExe(), platform)
 }

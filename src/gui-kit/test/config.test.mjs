@@ -8,6 +8,7 @@ import {
   ensureToken,
   loadConfig,
   resolveDriverExe,
+  toHostDriverPath,
 } from '../lib/config.js'
 
 function makeRoot(t) {
@@ -117,6 +118,57 @@ test('driver resolution falls back to ~/.dsh-fish/host-cua.json', (t) => {
   mkdirSync(join(home, '.dsh-fish'), { recursive: true })
   writeFileSync(join(home, '.dsh-fish', 'host-cua.json'), JSON.stringify({ exe: '/dsh/driver.exe' }))
   assert.equal(resolveDriverExe({ config: {}, env: {} }), '/dsh/driver.exe')
+})
+
+test('toHostDriverPath converts Windows drives for WSL and leaves the rest alone', () => {
+  assert.equal(toHostDriverPath('C:\\Users\\x\\cua-driver.exe', 'linux'), '/mnt/c/Users/x/cua-driver.exe')
+  assert.equal(toHostDriverPath('C:/Users/x/cua-driver.exe', 'linux'), '/mnt/c/Users/x/cua-driver.exe')
+  assert.equal(toHostDriverPath('D:\\tools\\cua-driver.exe', 'linux'), '/mnt/d/tools/cua-driver.exe')
+  // POSIX paths and win32 hosts are unchanged.
+  assert.equal(toHostDriverPath('/usr/local/bin/cua-driver', 'linux'), '/usr/local/bin/cua-driver')
+  assert.equal(toHostDriverPath('C:\\Users\\x\\cua-driver.exe', 'win32'), 'C:\\Users\\x\\cua-driver.exe')
+  // UNC paths cannot be spawned from WSL without an explicit mount; unchanged.
+  assert.equal(toHostDriverPath('\\\\server\\share\\cua-driver.exe', 'linux'), '\\\\server\\share\\cua-driver.exe')
+  assert.equal(toHostDriverPath('', 'linux'), '')
+})
+
+test('resolveDriverExe converts Windows paths from config and env on WSL', () => {
+  const linux = 'linux'
+  assert.equal(
+    resolveDriverExe({ config: { driver: { exe: 'C:\\Users\\x\\cua-driver.exe' } }, env: {}, platform: linux }),
+    '/mnt/c/Users/x/cua-driver.exe',
+  )
+  assert.equal(
+    resolveDriverExe({ config: { driver: { exe: 'C:/Users/x/cua-driver.exe' } }, env: {}, platform: linux }),
+    '/mnt/c/Users/x/cua-driver.exe',
+  )
+  assert.equal(
+    resolveDriverExe({ config: {}, env: { GUI_KIT_DRIVER_EXE: 'D:\\tools\\cua-driver.exe' }, platform: linux }),
+    '/mnt/d/tools/cua-driver.exe',
+  )
+  // POSIX stays POSIX; win32 keeps its native spelling.
+  assert.equal(
+    resolveDriverExe({ config: { driver: { exe: '/opt/cua-driver' } }, env: {}, platform: linux }),
+    '/opt/cua-driver',
+  )
+  assert.equal(
+    resolveDriverExe({ config: { driver: { exe: 'C:\\Users\\x\\cua-driver.exe' } }, env: {}, platform: 'win32' }),
+    'C:\\Users\\x\\cua-driver.exe',
+  )
+})
+
+test('host-cua.json Windows paths are converted on WSL hosts', (t) => {
+  const home = makeRoot(t)
+  withHome(t, home)
+  mkdirSync(join(home, '.dsh-fish'), { recursive: true })
+  writeFileSync(
+    join(home, '.dsh-fish', 'host-cua.json'),
+    JSON.stringify({ exe: 'C:\\Users\\x\\AppData\\Local\\cua-driver.exe' }),
+  )
+  assert.equal(
+    resolveDriverExe({ config: {}, env: {}, platform: 'linux' }),
+    '/mnt/c/Users/x/AppData/Local/cua-driver.exe',
+  )
 })
 
 test('driver resolution tolerates missing or corrupt host-cua.json', (t) => {

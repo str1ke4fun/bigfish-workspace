@@ -79,11 +79,11 @@ gui-kit listening on http://127.0.0.1:8791
 ```
 
 - `port`：`serve` 的默认端口；`--port` 优先级更高。
-- `driver.exe`：驱动可执行文件路径（Windows 路径或 WSL `/mnt/c/...` 路径）。
+- `driver.exe`：驱动可执行文件路径。在 WSL/Linux 上，盘符路径（`C:\...` 或 `C:/...`）会自动转成 `/mnt/c/...` 再执行；POSIX 路径原样使用，UNC（`\\server\share\...`）路径不做转换，需要自己提供已挂载路径。Windows 本机上原样使用。
 - `media.retentionHours`：媒体保留小时数，服务启动时和每小时清扫一次。
 - `audit.titles`、`observe.defaultDetail`：预留项；当前审计不单独写窗口标题，观察细节由租约的 `detail`/`defaultDetail` 决定。
 
-驱动解析顺序是 `config.driver.exe` → `GUI_KIT_DRIVER_EXE` → `~/.dsh-fish/host-cua.json`。启动驱动时会：
+驱动解析顺序是 `config.driver.exe` → `GUI_KIT_DRIVER_EXE` → `~/.dsh-fish/host-cua.json`；三个来源里的盘符路径都在非 Windows 主机上统一转成 `/mnt/<盘符>/...` 后再 `spawn`。启动驱动时会：
 
 - 只接受固定的工具上限，不把驱动完整的 62 个工具暴露出去；
 - 剔除环境里的凭据形态变量（`*KEY*`、`*TOKEN*`、`*SECRET*` 等）和 `DSH_*`；
