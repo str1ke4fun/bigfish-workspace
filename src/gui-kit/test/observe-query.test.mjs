@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { diff, find, snapshot, verify } from '../lib/observe.js'
+import { diff, find, redactElements, snapshot, verify } from '../lib/observe.js'
 
 /** A real `list_windows` row with a configurable window id. */
 function windowOf(windowId, overrides = {}) {
@@ -37,6 +37,17 @@ const WINDOWS = [
   windowOf(94),
   windowOf(95),
   windowOf(96),
+  windowOf(97),
+  windowOf(98),
+  windowOf(99),
+  windowOf(100),
+  windowOf(101),
+  windowOf(102),
+  windowOf(103),
+  windowOf(104),
+  windowOf(105),
+  windowOf(106),
+  windowOf(107),
   WEIXIN_WINDOW,
 ]
 
@@ -106,8 +117,9 @@ function targetOf(windowId, pid = 2) {
 }
 
 /**
- * Driver double. `elements` may be an array or a getter so a test can mutate
- * the tree between snapshots. With `diffRows` set, a `since` read answers with
+ * Driver double. `windows` and `elements` may be arrays or getters so a test
+ * can change the tree between calls; `handler(args)` can answer a specific
+ * `get_window_state` request. With `diffRows` set, a `since` read answers with
  * a diff payload rather than a full element list.
  */
 function fakeDriver({
@@ -116,6 +128,7 @@ function fakeDriver({
   diffRows = null,
   windowResult,
   windowThrows = null,
+  handler = null,
 } = {}) {
   const calls = []
   return {
@@ -123,10 +136,15 @@ function fakeDriver({
     async call(tool, args = {}) {
       calls.push({ tool, args })
       if (tool === 'list_windows') {
-        return { structuredContent: { windows } }
+        const list = typeof windows === 'function' ? windows() : windows
+        return { structuredContent: { windows: list } }
       }
       if (tool === 'get_window_state') {
         if (windowThrows) throw windowThrows
+        if (handler) {
+          const handled = handler(args)
+          if (handled !== undefined) return handled
+        }
         if (windowResult !== undefined) return windowResult
         if (diffRows && args.since !== undefined) {
           return { structuredContent: { snapshot_id: 's2', ...diffRows } }
@@ -150,6 +168,9 @@ test('find filters by case-insensitive name substring and verify returns boolean
   assert.equal(hits.length, 2)
   assert.ok(hits.every((element) => /save/i.test(element.name)))
   assert.deepEqual(hits.map((element) => element.ref), ['s1:1', 's1:2'])
+  // The snapshot id rides alongside the array for staleness detection.
+  assert.equal(hits.snapshotId, 's1')
+  assert.equal(Object.keys(hits).includes('snapshotId'), false)
 
   const out = await verify({
     driver,
@@ -158,6 +179,7 @@ test('find filters by case-insensitive name substring and verify returns boolean
     predicates: [{ kind: 'text', ref: hits[0].ref, text: 'Save' }],
   })
   assert.deepEqual(out, [{ kind: 'text', ok: true }])
+  assert.equal(out.snapshotId, 's1')
 })
 
 test('find takes a fresh snapshot when the cache is empty and reuses it after', async () => {
@@ -173,7 +195,7 @@ test('find takes a fresh snapshot when the cache is empty and reuses it after', 
   assert.equal(treeCalls(driver).length, 1, 'cached tree must not be re-captured')
 })
 
-test('find matches roles and never returns content the detail would redact', async () => {
+test('find matches roles, cannot probe body text at structure, and is verbatim at full', async () => {
   const driver = fakeDriver()
 
   const byRole = await find({ driver, lease: MANAGED_LEASE, target: targetOf(83), query: 'edit' })
@@ -181,12 +203,13 @@ test('find matches roles and never returns content the detail would redact', asy
   // `edit` is not a control role: its name is content.
   assert.equal(byRole[0].name, '[text:6]')
 
-  const secret = await find({ driver, lease: MANAGED_LEASE, target: targetOf(83), query: '机密' })
-  assert.equal(secret.length, 1)
-  assert.equal(secret[0].name, '[text:4]')
-  assert.equal(secret[0].value, '[text:4]')
-  assert.equal(JSON.stringify(secret).includes('机密'), false)
-  assert.equal(JSON.stringify(secret).includes('秘密'), false)
+  // Body text is `[text:N]` at structure, so substring probing cannot find it.
+  assert.deepEqual(await find({ driver, lease: MANAGED_LEASE, target: targetOf(83), query: '机密' }), [])
+  assert.deepEqual(await find({ driver, lease: MANAGED_LEASE, target: targetOf(83), query: '秘密' }), [])
+
+  // Control labels remain queryable at structure.
+  const labels = await find({ driver, lease: MANAGED_LEASE, target: targetOf(83), query: 'Save' })
+  assert.deepEqual(labels.map((element) => element.ref), ['s1:1', 's1:2'])
 
   // The same cached tree, now requested at `full`, returns verbatim content.
   const verbose = await find({
@@ -207,6 +230,7 @@ test('verify answers each predicate with only kind/ok and maps unknown refs to T
     target: targetOf(84),
     predicates: [
       { kind: 'exists', ref: 's1:1' },
+      { kind: 'text', ref: 's1:1', text: 'Save' },
       { kind: 'text', ref: 's1:4', text: '秘密' },
       { kind: 'enabled', ref: 's1:3' },
       { kind: 'enabled', ref: 's1:1' },
@@ -214,23 +238,27 @@ test('verify answers each predicate with only kind/ok and maps unknown refs to T
       { kind: 'visible', ref: 's1:5' },
       { kind: 'exists', ref: 'nope' },
       { kind: 'text', ref: 's1:1', text: 'nope' },
+      { kind: 'exists', ref: '  s1:1  ' },
     ],
   })
 
   assert.deepEqual(out, [
     { kind: 'exists', ok: true },
     { kind: 'text', ok: true },
+    // Body text is redacted at structure: the probe must not succeed.
+    { kind: 'text', ok: false },
     { kind: 'enabled', ok: true },
     { kind: 'enabled', ok: false },
     { kind: 'visible', ok: true },
     { kind: 'visible', ok: false },
     { kind: 'exists', ok: false, code: 'TARGET_GONE' },
     { kind: 'text', ok: false },
+    { kind: 'exists', ok: true },
   ])
   // No predicate result may carry the matched text.
   assert.equal(JSON.stringify(out).includes('秘密'), false)
 
-  // `full` detail still yields booleans only.
+  // `full` detail still yields booleans only, but evaluates verbatim content.
   const full = await verify({
     driver,
     lease: { ...MANAGED_LEASE, defaultDetail: 'full' },
@@ -275,26 +303,29 @@ test('diff forwards since and returns normalized, redacted added/changed/removed
   assert.equal(call.args.include_screenshot, false)
 })
 
-test('diff requires since unless a cached snapshot supplies the baseline', async () => {
+test('diff always requires since, regardless of cached state', async () => {
   const driver = fakeDriver({ diffRows: DIFF_ROWS })
   const target = targetOf(87)
 
+  for (const since of [undefined, null, '', '   ', 5]) {
+    await assert.rejects(
+      () => diff({ driver, lease: MANAGED_LEASE, target, since }),
+      (err) => err.code === 'BAD_ARGS',
+    )
+  }
+  assert.equal(driver.calls.length, 0, 'BAD_ARGS must precede any driver call')
+
+  // A cached tree must not silently supply a baseline.
+  await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
+  driver.calls.length = 0
   await assert.rejects(
     () => diff({ driver, lease: MANAGED_LEASE, target }),
     (err) => err.code === 'BAD_ARGS',
   )
-  assert.equal(driver.calls.length, 0, 'BAD_ARGS must precede any driver call')
+  assert.equal(driver.calls.length, 0)
 
-  await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
-  driver.calls.length = 0
-
-  // No explicit `since`: the cached snapshot id is the baseline.
-  await diff({ driver, lease: MANAGED_LEASE, target })
-  assert.equal(treeCalls(driver)[0].args.since, 's1')
-
-  // An explicit `since` wins over the cache.
-  driver.calls.length = 0
-  await diff({ driver, lease: MANAGED_LEASE, target, since: 's0' })
+  // An explicit since is used verbatim (trimmed).
+  await diff({ driver, lease: MANAGED_LEASE, target, since: '  s0  ' })
   assert.equal(treeCalls(driver)[0].args.since, 's0')
 })
 
@@ -312,8 +343,81 @@ test('diff refuses a tree-less lease with DETAIL_NONE', async () => {
   assert.equal(treeCalls(driver).length, 0)
 })
 
+test('diff maps nested diff, *_elements aliases, text blocks and bare refs', async () => {
+  const nested = fakeDriver({
+    windows: [windowOf(103)],
+    windowResult: {
+      structuredContent: {
+        snapshot_id: 's2',
+        diff: {
+          added: [{ element_token: 'n:1', role: 'button', label: 'New', value: '' }],
+          changed: [{ element_token: 'n:2', role: 'text', label: '改', value: '' }],
+          removed: ['n:3'],
+        },
+      },
+    },
+  })
+  const nestedOut = await diff({ driver: nested, lease: MANAGED_LEASE, target: targetOf(103), since: 's1' })
+  assert.deepEqual(nestedOut.added.map((element) => element.name), ['New'])
+  assert.deepEqual(nestedOut.changed.map((element) => element.name), ['[text:1]'])
+  assert.deepEqual(nestedOut.removed.map((element) => element.ref), ['n:3'])
+
+  const aliased = fakeDriver({
+    windows: [windowOf(104)],
+    windowResult: {
+      structuredContent: {
+        added_elements: [{ element_token: 'a:1', role: 'button', label: 'Alias', value: '' }],
+        changed_elements: [{ element_token: 'a:2', role: 'button', label: 'Changed', value: '' }],
+        removed_elements: ['a:3'],
+      },
+    },
+  })
+  const aliasOut = await diff({ driver: aliased, lease: MANAGED_LEASE, target: targetOf(104), since: 's1' })
+  assert.deepEqual(aliasOut.added.map((element) => element.name), ['Alias'])
+  assert.deepEqual(aliasOut.changed.map((element) => element.name), ['Changed'])
+  assert.deepEqual(aliasOut.removed.map((element) => element.ref), ['a:3'])
+
+  const textOnly = fakeDriver({
+    windows: [windowOf(105)],
+    windowResult: {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          added: [{ element_token: 't:1', role: 'button', label: 'Text', value: '' }],
+          removed: ['t:2'],
+        }),
+      }],
+    },
+  })
+  const textOut = await diff({ driver: textOnly, lease: MANAGED_LEASE, target: targetOf(105), since: 's1' })
+  assert.deepEqual(textOut.added.map((element) => element.name), ['Text'])
+  assert.deepEqual(textOut.changed, [])
+  assert.deepEqual(textOut.removed.map((element) => element.ref), ['t:2'])
+
+  const bare = fakeDriver({
+    windows: [windowOf(106)],
+    windowResult: { structuredContent: { removed: ['s1:9'] } },
+  })
+  const bareOut = await diff({ driver: bare, lease: MANAGED_LEASE, target: targetOf(106), since: 's1' })
+  assert.deepEqual(bareOut.added, [])
+  assert.deepEqual(bareOut.changed, [])
+  assert.deepEqual(bareOut.removed.map((element) => element.ref), ['s1:9'])
+})
+
+test('diff rejects an unrecognized payload instead of claiming no changes', async () => {
+  const driver = fakeDriver({
+    windows: [windowOf(107)],
+    windowResult: { structuredContent: { snapshot_id: 's2', elements: [] } },
+  })
+  await assert.rejects(
+    () => diff({ driver, lease: MANAGED_LEASE, target: targetOf(107), since: 's1' }),
+    (err) => err.code === 'CAPTURE_INVALID',
+  )
+})
+
 test('verify compares String(ref) exactly, never coercing 0 or empty', async () => {
   const driver = fakeDriver({
+    windows: [windowOf(89)],
     elements: [
       { element_token: 0, role: 'button', label: 'Zero', value: '' },
       { element_token: '1', role: 'button', label: 'One', value: '' },
@@ -355,20 +459,166 @@ test('verify compares String(ref) exactly, never coercing 0 or empty', async () 
   )
 })
 
-test('a new tree snapshot replaces the cached one', async () => {
+test('a new canonical tree snapshot replaces the cached one', async () => {
   let current = ELEMENTS
-  const driver = fakeDriver({ elements: () => current })
+  const driver = fakeDriver({ windows: [windowOf(90)], elements: () => current })
   const target = targetOf(90)
 
   await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
-  assert.equal((await find({ driver, lease: MANAGED_LEASE, target, query: 'save' })).length, 2)
+  assert.equal((await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })).length, 2)
 
   current = [{ element_token: 's9:1', role: 'button', label: 'Only', value: '' }]
   await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
 
-  assert.deepEqual(await find({ driver, lease: MANAGED_LEASE, target, query: 'save' }), [])
+  assert.deepEqual(await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' }), [])
   const hits = await find({ driver, lease: MANAGED_LEASE, target, query: 'only' })
   assert.deepEqual(hits.map((element) => element.ref), ['s9:1'])
+})
+
+test('filtered, diff and empty snapshots never poison or replace the cached tree', async () => {
+  // snapshot({ query }) returns a filtered subset; it must not become the cache.
+  const queryDriver = fakeDriver({
+    windows: [windowOf(98)],
+    handler: (args) => (args.query
+      ? {
+        structuredContent: {
+          snapshot_id: 'sq',
+          elements: [{ element_token: 'q:1', role: 'button', label: 'Save', value: '' }],
+        },
+      }
+      : undefined),
+  })
+  const queryTarget = targetOf(98)
+  await snapshot({ driver: queryDriver, lease: MANAGED_LEASE, target: queryTarget, detail: 'structure' })
+  const filtered = await snapshot({
+    driver: queryDriver,
+    lease: MANAGED_LEASE,
+    target: queryTarget,
+    detail: 'structure',
+    query: 'Save',
+  })
+  assert.deepEqual(filtered.elements.map((element) => element.ref), ['q:1'])
+  const afterQuery = await find({
+    driver: queryDriver,
+    lease: MANAGED_LEASE,
+    target: queryTarget,
+    query: 'edit',
+  })
+  assert.deepEqual(afterQuery.map((element) => element.ref), ['s1:3'])
+
+  // snapshot({ since }) returns a diff payload without an elements array.
+  const sinceDriver = fakeDriver({
+    windows: [windowOf(99)],
+    handler: (args) => (args.since ? { structuredContent: { snapshot_id: 'sd', ...DIFF_ROWS } } : undefined),
+  })
+  const sinceTarget = targetOf(99)
+  await snapshot({ driver: sinceDriver, lease: MANAGED_LEASE, target: sinceTarget, detail: 'structure' })
+  const diffSnap = await snapshot({
+    driver: sinceDriver,
+    lease: MANAGED_LEASE,
+    target: sinceTarget,
+    detail: 'structure',
+    since: 's0',
+  })
+  assert.deepEqual(diffSnap.elements, [])
+  const afterSince = await find({
+    driver: sinceDriver,
+    lease: MANAGED_LEASE,
+    target: sinceTarget,
+    query: 'edit',
+  })
+  assert.deepEqual(afterSince.map((element) => element.ref), ['s1:3'])
+
+  // An empty elements array must not overwrite the good tree.
+  let empty = false
+  const emptyDriver = fakeDriver({
+    windows: [windowOf(100)],
+    elements: () => (empty ? [] : ELEMENTS),
+  })
+  const emptyTarget = targetOf(100)
+  await snapshot({ driver: emptyDriver, lease: MANAGED_LEASE, target: emptyTarget, detail: 'structure' })
+  empty = true
+  const emptySnap = await snapshot({
+    driver: emptyDriver,
+    lease: MANAGED_LEASE,
+    target: emptyTarget,
+    detail: 'structure',
+  })
+  assert.deepEqual(emptySnap.elements, [])
+  const afterEmpty = await find({
+    driver: emptyDriver,
+    lease: MANAGED_LEASE,
+    target: emptyTarget,
+    query: 'edit',
+  })
+  assert.deepEqual(afterEmpty.map((element) => element.ref), ['s1:3'])
+})
+
+test('a recycled HWND under another app is a cache miss', async () => {
+  let app = 'Code.exe'
+  let current = ELEMENTS
+  const windows = () => [windowOf(102, { app_name: app })]
+  const driver = fakeDriver({ windows, elements: () => current })
+  const lease = { ...MANAGED_LEASE, apps: { allow: ['Code.exe', 'Notepad.exe'], deny: [] } }
+  const target = targetOf(102)
+
+  await snapshot({ driver, lease, target, detail: 'structure' })
+  app = 'Notepad.exe'
+  current = [{ element_token: 'n:1', role: 'button', label: 'Fresh', value: '' }]
+
+  assert.deepEqual(await find({ driver, lease, target, query: 'edit' }), [])
+  const fresh = await find({ driver, lease, target, query: 'fresh' })
+  assert.deepEqual(fresh.map((element) => element.ref), ['n:1'])
+  assert.equal(fresh.snapshotId, 's1')
+})
+
+test('a none lease never reads a tree cached under a broader lease', async () => {
+  const driver = fakeDriver({ windows: [windowOf(101)] })
+  const target = targetOf(101)
+  await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
+  const before = treeCalls(driver).length
+
+  const noneLease = { ...MANAGED_LEASE, defaultDetail: 'none' }
+  assert.deepEqual(await find({ driver, lease: noneLease, target, query: 'edit' }), [])
+  assert.deepEqual(
+    await verify({ driver, lease: noneLease, target, predicates: [{ kind: 'exists', ref: 's1:3' }] }),
+    [{ kind: 'exists', ok: false, code: 'DETAIL_NONE' }],
+  )
+  assert.equal(treeCalls(driver).length, before, 'a none lease must not capture a tree')
+})
+
+test('returned rows cannot mutate the cached tree', async () => {
+  const driver = fakeDriver({ windows: [windowOf(97)] })
+  const target = targetOf(97)
+
+  const first = await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })
+  assert.ok(first[0].frame)
+  first[0].name = 'MUTATED'
+  first[0].frame.width = 9999
+  first[0].actions.push('evil')
+
+  const snap = await snapshot({ driver, lease: MANAGED_LEASE, target, detail: 'structure' })
+  snap.elements[0].frame.width = 111
+
+  const second = await find({ driver, lease: MANAGED_LEASE, target, query: 'Save' })
+  assert.equal(second[0].name, 'Save')
+  assert.equal(second[0].frame.width, 40)
+  assert.deepEqual(second[0].actions, ['invoke'])
+
+  // `redactElements` itself copies nested containers for both levels.
+  const source = [{
+    ref: 'x',
+    role: 'button',
+    name: 'X',
+    value: '',
+    frame: { width: 1, height: 2 },
+    actions: ['invoke'],
+  }]
+  for (const level of ['structure', 'full']) {
+    const [row] = redactElements(source, level)
+    assert.notStrictEqual(row.frame, source[0].frame)
+    assert.notStrictEqual(row.actions, source[0].actions)
+  }
 })
 
 test('tree-less detail never captures a tree for find or verify', async () => {
@@ -380,7 +630,7 @@ test('tree-less detail never captures a tree for find or verify', async () => {
     assert.deepEqual(await find({ driver, lease, target, query: 'Save' }), [])
     assert.deepEqual(
       await verify({ driver, lease, target, predicates: [{ kind: 'exists', ref: 's1:1' }] }),
-      [{ kind: 'exists', ok: false, code: 'TARGET_GONE' }],
+      [{ kind: 'exists', ok: false, code: 'DETAIL_NONE' }],
     )
     assert.equal(treeCalls(driver).length, 0)
   }

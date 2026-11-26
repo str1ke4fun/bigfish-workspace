@@ -29,11 +29,17 @@ const HIDDEN_TITLE = '[标题已隐藏]'
 const MAX_TITLE_CHARS = 200
 
 /**
- * Last tree snapshot per window, keyed by `pid:windowId`, so `find`/`verify`
- * can answer from the tree the caller most recently observed. Only tree-bearing
- * snapshots are stored: a metadata-only (`none`) or image-only snapshot carries
- * no elements to query, so it must not evict a usable tree.
+ * Last canonical tree snapshot per window, keyed by `app:pid:windowId`, so
+ * `find`/`verify` can answer from the tree the caller most recently observed.
+ *
+ * Only canonical captures are stored: a tree read with no driver-side
+ * `query`/`since` filter that actually returned an elements array. A filtered
+ * tree, a diff payload, or an empty/absent response must never replace a good
+ * entry. The app is part of the key so a recycled HWND cannot serve another
+ * application's tree; the TTL bounds how long a reused HWND (same app) can
+ * serve an old tree.
  */
+const SNAPSHOT_CACHE_TTL_MS = 120_000
 const MAX_CACHED_SNAPSHOTS = 64
 const snapshotCache = new Map()
 
@@ -152,13 +158,19 @@ export function redactElements(elements, detail = 'structure') {
     if (level === 'full') {
       const row = { ...element }
       if (Array.isArray(element.actions)) row.actions = [...element.actions]
+      if (element.frame && typeof element.frame === 'object') row.frame = { ...element.frame }
       out.push(row)
       continue
     }
 
     const row = {}
     for (const key of SAFE_ELEMENT_FIELDS) {
-      if (element[key] !== undefined) row[key] = element[key]
+      if (element[key] === undefined) continue
+      // Copy nested containers so a caller mutating a returned row cannot
+      // reach the cached snapshot.
+      row[key] = key === 'frame' && element[key] && typeof element[key] === 'object'
+        ? { ...element[key] }
+        : element[key]
     }
     if (Array.isArray(row.actions)) row.actions = [...row.actions]
     const role = asString(element.role)
@@ -373,24 +385,46 @@ function displayAllowed(lease, id) {
   return scope === 'any' || scope === id.trim().toLowerCase()
 }
 
-/** Exact `pid:windowId` key; a missing/empty part is never a valid identity. */
-function cacheKeyOf(pid, windowId) {
-  const pidText = asString(pid).trim()
-  const windowText = asString(windowId).trim()
-  if (!pidText || !windowText) return null
-  return `${pidText}:${windowText}`
+/**
+ * Exact `app:pid:windowId` key; a missing/empty part is never a valid
+ * identity. The resolved window's app is part of the key so a recycled HWND
+ * reported under a different app cannot serve the previous app's tree.
+ */
+function cacheKeyOf(window) {
+  const appText = asString(window?.app).trim().toLowerCase()
+  const pidText = asString(window?.pid).trim()
+  const windowText = asString(window?.windowId).trim()
+  if (!appText || !pidText || !windowText) return null
+  return `${appText}:${pidText}:${windowText}`
 }
 
-/** Replace the last tree snapshot for this window (a new snapshot wins). */
+/** Replace the last canonical tree snapshot for this window. */
 function rememberSnapshot(window, elements, snapshotId) {
-  const key = cacheKeyOf(window?.pid, window?.windowId)
+  const key = cacheKeyOf(window)
   if (!key) return
   // Delete before set so Map insertion order tracks freshness for eviction.
   snapshotCache.delete(key)
-  snapshotCache.set(key, { elements, snapshotId: asString(snapshotId) })
+  snapshotCache.set(key, {
+    elements,
+    snapshotId: asString(snapshotId),
+    at: Date.now(),
+  })
   while (snapshotCache.size > MAX_CACHED_SNAPSHOTS) {
     snapshotCache.delete(snapshotCache.keys().next().value)
   }
+}
+
+/** Fresh cache entry for this resolved window, or null (missing/stale). */
+function cachedSnapshot(window) {
+  const key = cacheKeyOf(window)
+  if (!key) return null
+  const entry = snapshotCache.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.at > SNAPSHOT_CACHE_TTL_MS) {
+    snapshotCache.delete(key)
+    return null
+  }
+  return entry
 }
 
 /**
@@ -446,12 +480,10 @@ async function captureWindow({
   }
   if (wantedTree) args.tree_format = 'elements'
   if (wantedImage) args.max_image_dimension = normalizeMaxDimension(maxDimension)
-  if (query !== undefined && query !== null && asString(query) !== '') {
-    args.query = asString(query)
-  }
-  if (since !== undefined && since !== null && asString(since) !== '') {
-    args.since = asString(since)
-  }
+  const includeQuery = query !== undefined && query !== null && asString(query) !== ''
+  const includeSince = since !== undefined && since !== null && asString(since) !== ''
+  if (includeQuery) args.query = asString(query)
+  if (includeSince) args.since = asString(since)
 
   const result = await callDriver(driver, 'get_window_state', args)
   if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
@@ -460,7 +492,17 @@ async function captureWindow({
   let rawElements = []
   if (wantedTree) {
     rawElements = normalizeElements(state.elements, 'uia')
-    rememberSnapshot(window, rawElements, state.snapshot_id ?? state.snapshotId)
+    // Only a canonical, unfiltered tree read may become the cached tree: a
+    // driver-side `query` returns a filtered subset, a `since` read returns a
+    // diff, and an empty/absent elements field carries no tree. None of them
+    // may replace a good entry.
+    const canonical = !includeQuery
+      && !includeSince
+      && Array.isArray(state.elements)
+      && state.elements.length > 0
+    if (canonical) {
+      rememberSnapshot(window, rawElements, state.snapshot_id ?? state.snapshotId)
+    }
     snap.elements = redactElements(rawElements, level)
   }
 
@@ -606,45 +648,67 @@ export async function displaySnapshot({ driver, lease, media, maxDimension } = {
 
 const PREDICATE_KINDS = new Set(['exists', 'text', 'enabled', 'visible'])
 
-/** Does this candidate look like a since-diff payload? */
-function diffCandidate(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const nested = value.diff && typeof value.diff === 'object' && !Array.isArray(value.diff)
+const DIFF_KEYS = ['added', 'changed', 'removed']
+
+/** A payload's diff blocks: nested `diff` first, then the payload itself. */
+function diffSources(value) {
+  const nested = value?.diff && typeof value.diff === 'object' && !Array.isArray(value.diff)
     ? value.diff
     : null
-  const looksLikeDiff = [nested, value].some((source) => (
-    source
-    && ['added', 'changed', 'removed'].some((key) => (
-      Array.isArray(source[key] ?? source[`${key}_elements`])
-    ))
-  ))
-  return looksLikeDiff ? value : null
+  return nested ? [nested, value] : [value]
+}
+
+/** First array for `key` (or its `*_elements` alias) across the sources. */
+function diffPart(value, key) {
+  for (const source of diffSources(value)) {
+    if (!source || typeof source !== 'object') continue
+    if (Array.isArray(source[key])) return source[key]
+    if (Array.isArray(source[`${key}_elements`])) return source[`${key}_elements`]
+  }
+  return null
+}
+
+/**
+ * Map a raw diff payload to `{ added, changed, removed }` arrays, or null when
+ * the payload is not a recognized diff. A payload that recognizes no side at
+ * all is *not* an empty diff: returning three empty arrays would claim "nothing
+ * changed" for an unrecognized response.
+ */
+function diffPayload(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const parts = {}
+  let recognized = false
+  for (const key of DIFF_KEYS) {
+    const rows = diffPart(value, key)
+    if (rows) recognized = true
+    parts[key] = rows ?? []
+  }
+  return recognized ? parts : null
 }
 
 /**
  * Pull the diff payload out of a driver result. `get_window_state({ since })`
  * may answer with `{ added, changed, removed }` at the top level or nested
- * under `diff`, in structured content or a JSON text block.
+ * under `diff`, in structured content or a JSON text block. Returns null when
+ * no side is recognizable.
  */
 function diffStateOf(result) {
-  if (!result || typeof result !== 'object') return {}
+  if (!result || typeof result !== 'object') return null
 
-  const fromStructured = diffCandidate(result.structuredContent)
+  const fromStructured = diffPayload(result.structuredContent)
   if (fromStructured) return fromStructured
 
   for (const value of parsedTextBlocks(result)) {
-    const candidate = diffCandidate(value)
+    const candidate = diffPayload(value)
     if (candidate) return candidate
   }
-  return diffCandidate(result) ?? {}
+  return diffPayload(result)
 }
 
-function diffRows(state, key) {
-  const source = state.diff && typeof state.diff === 'object' && !Array.isArray(state.diff)
-    ? state.diff
-    : state
+/** Diff rows may be bare refs (`removed: ["s1:9"]`) or element rows. */
+function normalizeDiffRows(rows) {
   return normalizeElements(
-    source[key] ?? source[`${key}_elements`] ?? state[key] ?? [],
+    rows.map((row) => (typeof row === 'string' ? { ref: row } : row)),
     'uia',
   )
 }
@@ -660,29 +724,46 @@ function elementVisible(element, minimized) {
   return width > 0 && height > 0
 }
 
+/** Attach the snapshot id without changing the array wire shape. */
+function tagSnapshotId(rows, snapshotId) {
+  Object.defineProperty(rows, 'snapshotId', {
+    value: asString(snapshotId),
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  })
+  return rows
+}
+
 /**
  * Resolve the target/app policy and return the tree to answer a query from.
  *
- * A cached tree is reused when present; otherwise a fresh tree snapshot is
- * taken (never a screenshot). `none`/`image` leases have no tree to query:
- * their queries see an empty view rather than capturing content the lease
- * forbids.
+ * A cached canonical tree is reused when present and fresh; otherwise a fresh
+ * tree snapshot is taken (never a screenshot). `none`/`image` leases have no
+ * tree to query: `tree` is false and no capture happens, so a cache entry
+ * created under a broader lease can never be read through them.
  *
- * The raw rows are returned with the *current* lease's detail so `find`/`verify`
- * can redact to exactly the level this caller is allowed to see.
+ * The returned rows are **raw** and module-private. Callers must redact them
+ * to `level` before matching or returning anything.
  */
 async function snapshotView({ driver, lease, target }) {
   const window = await findWindowTarget(driver, target, lease?.apps)
   const level = resolveDetail(lease, window.app)
 
   if (level === 'none' || level === 'image') {
-    return { elements: [], snapshotId: '', level, minimized: window.minimized }
+    return {
+      tree: false,
+      elements: [],
+      snapshotId: '',
+      level,
+      minimized: window.minimized,
+    }
   }
 
-  const key = cacheKeyOf(window.pid, window.windowId)
-  const cached = key ? snapshotCache.get(key) : null
+  const cached = cachedSnapshot(window)
   if (cached) {
     return {
+      tree: true,
       elements: cached.elements,
       snapshotId: cached.snapshotId,
       level,
@@ -697,6 +778,7 @@ async function snapshotView({ driver, lease, target }) {
     screenshot: false,
   })
   return {
+    tree: true,
     elements: rawElements,
     snapshotId: snap.snapshotId,
     level,
@@ -706,9 +788,13 @@ async function snapshotView({ driver, lease, target }) {
 
 /**
  * Query the cached tree for elements whose name or role contains `query`
- * (case-insensitive). Matching sees the raw tree; returned rows are redacted
- * to the lease's detail, so `structure` can find a `[text:N]` row but never
- * read its content.
+ * (case-insensitive). Matching evaluates the *redacted* rows for this lease's
+ * detail: at `structure` control labels remain queryable, but body text is
+ * `[text:N]` and cannot be probed by repeated substring queries. At `full`
+ * matching sees verbatim names.
+ *
+ * The returned array carries a non-enumerable `snapshotId` so callers can
+ * detect that the tree they matched against is stale.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
@@ -727,43 +813,40 @@ export async function find({ driver, lease, target, query } = {}) {
   const needle = query.trim().toLowerCase()
 
   const view = await snapshotView({ driver, lease, target })
-  const matches = view.elements.filter((element) => (
+  const rows = redactElements(view.elements, view.level)
+  const matches = rows.filter((element) => (
     asString(element.name).toLowerCase().includes(needle)
     || asString(element.role).toLowerCase().includes(needle)
   ))
-  return redactElements(matches, view.level)
+  return tagSnapshotId(matches, view.snapshotId)
 }
 
 /**
  * Read the driver's since-diff for a window and normalize/redact each side.
  *
- * `since` may be supplied by the caller or default to the snapshot id of the
- * window's last cached tree. With neither available the call is `BAD_ARGS`
- * (a diff needs a baseline) before any driver traffic.
+ * `since` is always required: the baseline is never inferred from hidden cache
+ * state, so the same request behaves the same way everywhere. A missing or
+ * non-string `since` is `BAD_ARGS` before any driver traffic.
+ *
+ * A driver response that carries no recognizable diff payload is
+ * `CAPTURE_INVALID`; returning three empty arrays would falsely claim that
+ * nothing changed.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
  * @param {object} options.lease Verified lease (pass directly; never clone).
  * @param {{ kind: 'window', pid: number|string, windowId: number|string }} options.target
- * @param {string} [options.since] Snapshot id to diff from.
+ * @param {string} options.since Snapshot id to diff from.
  * @returns {Promise<{ added: object[], changed: object[], removed: object[] }>}
  */
 export async function diff({ driver, lease, target, since } = {}) {
   if (!driver || typeof driver.call !== 'function') {
     throw new GuiError('BAD_ARGS', 'diff requires a driver')
   }
-  if (since !== undefined && since !== null && typeof since !== 'string') {
-    throw new GuiError('BAD_ARGS', 'diff requires since to be a string')
+  if (typeof since !== 'string' || since.trim() === '') {
+    throw new GuiError('BAD_ARGS', 'diff requires since to be a non-empty string')
   }
-
-  let baseline = typeof since === 'string' ? since.trim() : ''
-  if (!baseline && target?.kind === 'window') {
-    const key = cacheKeyOf(target.pid, target.windowId)
-    baseline = key ? asString(snapshotCache.get(key)?.snapshotId).trim() : ''
-  }
-  if (!baseline) {
-    throw new GuiError('BAD_ARGS', 'diff requires since (no cached snapshot)')
-  }
+  const baseline = since.trim()
 
   const window = await findWindowTarget(driver, target, lease?.apps)
   const level = resolveDetail(lease, window.app)
@@ -782,10 +865,13 @@ export async function diff({ driver, lease, target, since } = {}) {
   if (result?.isError) throw driverErrorOf(result, { surface: 'window' })
 
   const state = diffStateOf(result)
+  if (!state) {
+    throw new GuiError('CAPTURE_INVALID', 'driver returned no recognizable diff payload')
+  }
   return {
-    added: redactElements(diffRows(state, 'added'), level),
-    changed: redactElements(diffRows(state, 'changed'), level),
-    removed: redactElements(diffRows(state, 'removed'), level),
+    added: redactElements(normalizeDiffRows(state.added), level),
+    changed: redactElements(normalizeDiffRows(state.changed), level),
+    removed: redactElements(normalizeDiffRows(state.removed), level),
   }
 }
 
@@ -802,9 +888,10 @@ function normalizePredicate(predicate, index) {
   }
 
   // `ref` may be numeric, but it is compared as an exact string: 0 is "0",
-  // never empty, and "1" never matches "01".
+  // never empty, and "1" never matches "01". Like `text`, a string ref is
+  // trimmed before comparison.
   const ref = typeof predicate.ref === 'string'
-    ? predicate.ref
+    ? predicate.ref.trim()
     : (typeof predicate.ref === 'number' && Number.isFinite(predicate.ref) ? String(predicate.ref) : '')
   if (!ref) {
     throw new GuiError('BAD_ARGS', `predicate ${index} requires a ref`)
@@ -822,7 +909,16 @@ function normalizePredicate(predicate, index) {
 /**
  * Assert predicates against the cached tree. One `{ kind, ok }` per predicate;
  * a ref that is not in the snapshot yields `{ ok:false, code:'TARGET_GONE' }`.
+ *
+ * Assertions evaluate the *redacted* rows for this lease's detail, so a
+ * `text` predicate at `structure` cannot probe body text (`[text:N]`), while
+ * control labels remain queryable; at `full` behavior is verbatim. A lease
+ * whose detail has no tree (`none`/`image`) yields a distinct
+ * `DETAIL_NONE` code per predicate rather than claiming the element is gone.
+ *
  * Results never carry the element's name or value, only booleans and codes.
+ * The returned array carries a non-enumerable `snapshotId` for staleness
+ * detection.
  *
  * @param {object} options
  * @param {{ call(tool: string, args?: object): Promise<unknown> }} options.driver
@@ -842,13 +938,22 @@ export async function verify({ driver, lease, target, predicates } = {}) {
   const normalized = predicates.map(normalizePredicate)
 
   const view = await snapshotView({ driver, lease, target })
+  if (!view.tree) {
+    return tagSnapshotId(normalized.map((predicate) => ({
+      kind: predicate.kind,
+      ok: false,
+      code: 'DETAIL_NONE',
+    })), view.snapshotId)
+  }
+
+  const rows = redactElements(view.elements, view.level)
   const byRef = new Map()
-  for (const element of view.elements) {
+  for (const element of rows) {
     const ref = asString(element.ref).trim()
     if (ref) byRef.set(ref, element)
   }
 
-  return normalized.map((predicate) => {
+  const results = normalized.map((predicate) => {
     const element = byRef.get(predicate.ref)
     if (!element) return { kind: predicate.kind, ok: false, code: 'TARGET_GONE' }
 
@@ -870,4 +975,5 @@ export async function verify({ driver, lease, target, predicates } = {}) {
         return { kind: predicate.kind, ok: false }
     }
   })
+  return tagSnapshotId(results, view.snapshotId)
 }
