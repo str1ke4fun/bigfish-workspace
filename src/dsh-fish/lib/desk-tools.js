@@ -20,7 +20,10 @@ import { defineTool } from './tool.js'
 import { registerTool } from './tool-result.js'
 import { toJsonSchema } from './toolschema.js'
 import { saveImage as defaultSaveImage } from './media.js'
-import { listDisplays as defaultListDisplays } from './displays.js'
+import {
+  listDisplays as defaultListDisplays,
+  DEFAULT_POWERSHELL_EXE,
+} from './displays.js'
 import { startForegroundWatcher } from './foreground.js'
 import {
   buildDeskState, asObject, cloneBounds, maskTitle,
@@ -88,6 +91,11 @@ function errorResponse(err) {
 
 function hasText(value) {
   return typeof value === 'string' && value.trim() !== ''
+}
+
+/** 坐标必须是真正的数字：`Number(null)`/`Number('')` 会变成 0，不能当坐标。 */
+function isNumberValue(value) {
+  return typeof value === 'number' && Number.isFinite(value)
 }
 
 function windowIdOf(target) {
@@ -212,7 +220,7 @@ function driverCodeOf(result) {
  *   hostCua: object, root?: string, config?: object, guard?: object,
  *   screen?: object, tasks?: object[]|Function,
  *   listDisplays?: Function, probe?: object|Function,
- *   saveImage?: Function, log?: Function,
+ *   startWatcher?: Function, saveImage?: Function, log?: Function,
  * }} deps
  */
 export function registerDeskTools(ctx, {
@@ -224,6 +232,7 @@ export function registerDeskTools(ctx, {
   tasks = [],
   listDisplays = defaultListDisplays,
   probe = null,
+  startWatcher = startForegroundWatcher,
   saveImage = defaultSaveImage,
   log = () => {},
 } = {}) {
@@ -324,9 +333,11 @@ export function registerDeskTools(ctx, {
     if (probe) return
     if (foregroundWatcher) return
     try {
-      foregroundWatcher = startForegroundWatcher({
+      foregroundWatcher = startWatcher({
         intervalMs: 2000,
-        powershellExe: config?.presence?.powershellExe || undefined,
+        // 服务 PATH 没有 Windows 目录；必须给 WSL interop 的绝对路径，
+        // 否则 systemd 下 spawn 直接 ENOENT，前台永远拿不到样本。
+        powershellExe: config?.presence?.powershellExe || DEFAULT_POWERSHELL_EXE,
         onSample: (sample) => { latestSample = sample },
         onError: (err) => log(`[desk] 前台探测失败：${String(err?.why ?? err?.message ?? err).slice(0, 160)}`),
         log,
@@ -363,8 +374,21 @@ export function registerDeskTools(ctx, {
 
   // ---- 解析一个目标 ----
   async function resolveOne(args = {}) {
-    const [targets, displayInfo] = await Promise.all([collectTargets(), displaysNow()])
-    const display = await currentDisplay(displayInfo.displays)
+    // 托管屏是目标解析的边界：配置了屏但读不到列表时不能把 pool 放宽到
+    // 所有显示器，必须 fail closed。
+    const wantedDisplay = cfg.display
+    let display = null
+    if (wantedDisplay && typeof wantedDisplay === 'object' && !Array.isArray(wantedDisplay)) {
+      display = wantedDisplay
+    } else {
+      const displayInfo = await displaysNow()
+      if (!displayInfo.ok) {
+        if (wantedDisplay) return fail('DISPLAY_ENUM_FAILED')
+      } else {
+        display = await currentDisplay(displayInfo.displays)
+      }
+    }
+    const targets = await collectTargets()
     let frontmost = null
     if (args.frontmost === true) {
       frontmost = await frontmostOf(targets)
@@ -392,10 +416,11 @@ export function registerDeskTools(ctx, {
   }
 
   // ---- 看一眼 ----
-  function formatSnapshot(snapshot, detail, summary) {
+  function formatSnapshot(snapshot, detail, summary, { redact = true } = {}) {
     const source = asObject(snapshot) ?? {}
     const raw = rows(source.elements)
-    const elements = detail === 'structure' ? redactElements(raw) : raw
+    // gui-kit 的 structure 快照已经脱敏过，再套一层只会把 `[text:N]` 二次编码。
+    const elements = detail === 'structure' && redact ? redactElements(raw) : raw
     const tree = detail === 'none' ? '' : sanitizeTree(renderRows(elements), guard)
     return {
       ok: true,
@@ -426,7 +451,7 @@ export function registerDeskTools(ctx, {
       }
       if (hasText(args.query)) payload.query = String(args.query)
       const snapshot = await hostCua.callCapability('observe.snapshot', payload, { allowObserve: true })
-      const out = formatSnapshot(snapshot, detail, summary)
+      const out = formatSnapshot(snapshot, detail, summary, { redact: false })
       hostCua.noteTarget?.(summary)
       return out
     }
@@ -489,10 +514,11 @@ export function registerDeskTools(ctx, {
   }
 
   function pressedModifiers(list) {
-    const mods = Array.isArray(list)
-      ? [...new Set(list.map((m) => String(m).toLowerCase()))].filter((m) => ['ctrl', 'shift', 'alt'].includes(m))
-      : []
-    if (Array.isArray(list) && list.length !== mods.length) return { code: 'BAD_ARGS' }
+    if (list === undefined || list === null) return { modifiers: [] }
+    if (!Array.isArray(list)) return { code: 'BAD_ARGS' }
+    const mods = [...new Set(list.map((m) => String(m).toLowerCase()))]
+      .filter((m) => ['ctrl', 'shift', 'alt'].includes(m))
+    if (list.length !== mods.length) return { code: 'BAD_ARGS' }
     return { modifiers: mods }
   }
 
@@ -502,7 +528,7 @@ export function registerDeskTools(ctx, {
     if (action.type === 'click') {
       const payload = { ...base }
       if (hasText(action.ref)) payload.ref = String(action.ref)
-      else if (Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y))) {
+      else if (isNumberValue(action.x) && isNumberValue(action.y)) {
         let captureId = hasText(action.captureId) ? String(action.captureId) : ''
         if (!captureId) {
           const shot = await lookAt(target, { detail: 'full', screenshot: true })
@@ -511,8 +537,8 @@ export function registerDeskTools(ctx, {
           if (shot.path) evidence.path = shot.path
           if (!captureId) throw coded('CAPTURE_REQUIRED')
         }
-        payload.x = Number(action.x)
-        payload.y = Number(action.y)
+        payload.x = action.x
+        payload.y = action.y
         payload.captureId = captureId
         evidence.captureId = captureId
       } else {
@@ -584,7 +610,7 @@ export function registerDeskTools(ctx, {
     if (!['click', 'type', 'key'].includes(action.type)) throw coded('BACKEND_UNSUPPORTED')
     const common = { pid: target.pid, window_id: target.windowId, delivery_mode: 'background' }
     if (action.type === 'click') {
-      if (Number.isFinite(Number(action.x)) || Number.isFinite(Number(action.y))) {
+      if (isNumberValue(action.x) || isNumberValue(action.y)) {
         throw coded('BACKEND_UNSUPPORTED')
       }
       if (!hasText(action.ref)) throw coded('BAD_ARGS')
@@ -718,8 +744,10 @@ export function registerDeskTools(ctx, {
       return run(async () => {
         const off = requireObserve()
         if (off) return off
+        // 先枚举一次显示器，再把同一份列表交给 deskStatus，避免一次调用枚举两次。
+        const displayInfo = await displaysNow()
         const status = typeof hostCua.deskStatus === 'function'
-          ? await hostCua.deskStatus()
+          ? await hostCua.deskStatus({ displays: displayInfo.ok ? displayInfo.displays : [] })
           : hostCua.status()
         // deskStatus 已经带 targets/candidates；不要为了同一份快照再打一次
         // /control/visual。没有 deskStatus 的旧注入才单独取。
@@ -733,7 +761,6 @@ export function registerDeskTools(ctx, {
           : (typeof hostCua.visual === 'function'
             ? await hostCua.visual()
             : { targets: [], candidates: [], lastAction: null, leases: [] })
-        const displayInfo = await displaysNow()
         const frontmost = await frontmostOf(status.targets ?? visual.targets ?? [])
         const tasksList = await readTasks()
         const screenStatus = typeof screen?.status === 'function' ? screen.status() : null
@@ -744,7 +771,14 @@ export function registerDeskTools(ctx, {
           screen: screenStatus,
           tasks: tasksList,
         })
-        if (!displayInfo.ok) state.displaysError = displayInfo.code
+        // Ruling #6：没有 probe 样本就不猜前台；Task 4 的 buildDeskState 会回退到
+        // 第一个 onScreen 窗口，这里必须显式抹掉并把文本投影重算一遍。
+        if (!frontmost) state.frontmost = null
+        if (!displayInfo.ok) {
+          state.displaysError = displayInfo.code
+          // 托管屏配置了却读不到列表：无法判断窗口归属，别把整池窗口当托管。
+          if (cfg.display) state.windows = []
+        }
         state.text = textOf(state)
         return state
       })
@@ -809,6 +843,23 @@ export function registerDeskTools(ctx, {
   let framesId = ''
   let frameTarget = null
 
+  /**
+   * 停当前帧流。不再持有的 id 立刻清掉，避免重复 start 时把旧流留成孤儿；
+   * 失败只记日志（停止是 best-effort）。
+   */
+  async function stopFramesQuietly() {
+    const id = framesId
+    framesId = ''
+    frameTarget = null
+    if (!id) return null
+    try {
+      return await hostCua.callCapability('frames.stop', { framesId: id }, { allowObserve: true })
+    } catch (err) {
+      log(`[desk] 帧流停止失败：${mapCode(err?.code)}`)
+      return null
+    }
+  }
+
   register({
     name: 'desk_watch',
     description:
@@ -834,9 +885,11 @@ export function registerDeskTools(ctx, {
           if (!resolved.ok) return resolved
           const detail = resolveDetail(resolved.target.app, cfg)
           if (!IMAGE_DETAILS.has(detail)) return fail('MODE_DENIED', '这个应用只允许看结构，不给帧像素')
+          // 一个工具实例同时只保留一路流：先停旧的，再开新的。
+          if (framesId) await stopFramesQuietly()
           const value = await hostCua.callCapability('frames.start', {
             target: refOf(resolved.target),
-            fps: Number.isFinite(Number(args.fps)) ? Number(args.fps) : undefined,
+            fps: isNumberValue(args.fps) ? args.fps : undefined,
             detail,
             maxDimension: 1280,
           }, { allowObserve: true })
@@ -849,17 +902,21 @@ export function registerDeskTools(ctx, {
           if (!framesId) return fail('BAD_ARGS', '先 start 一路帧流')
           const value = await hostCua.callCapability('frames.next', {
             framesId,
-            sinceSeq: Number.isFinite(Number(args.sinceSeq)) ? Number(args.sinceSeq) : undefined,
+            sinceSeq: isNumberValue(args.sinceSeq) ? args.sinceSeq : undefined,
           }, { allowObserve: true })
           return { ok: true, action, target: frameTarget, framesId, frames: value }
         }
         if (action === 'stop') {
           if (!framesId) return fail('BAD_ARGS', '现在没有在跑的帧流')
-          const value = await hostCua.callCapability('frames.stop', { framesId }, { allowObserve: true })
-          const stopped = { framesId, target: frameTarget }
-          framesId = ''
-          frameTarget = null
-          return { ok: true, action, ...stopped, frames: value }
+          const id = framesId
+          const target = frameTarget
+          try {
+            const value = await hostCua.callCapability('frames.stop', { framesId: id }, { allowObserve: true })
+            return { ok: true, action, framesId: id, target, frames: value }
+          } finally {
+            framesId = ''
+            frameTarget = null
+          }
         }
         return fail('BAD_ARGS', 'action 只能是 start/next/stop')
       })
@@ -901,7 +958,7 @@ export function registerDeskTools(ctx, {
         if (resolveDetail(target.app, cfg) === 'none') return fail('DETAIL_NONE')
         if (resolveInput(target.app, cfg) !== 'allow') return fail('INPUT_DENIED')
 
-        const wantsXY = Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y))
+        const wantsXY = isNumberValue(action.x) && isNumberValue(action.y)
         const needsCapture = (action.type === 'click' && !hasText(action.ref) && wantsXY && !hasText(action.captureId))
           || (action.type === 'drag' && !hasText(action.captureId))
         if (needsCapture && !isGuiKit()) return fail('BACKEND_UNSUPPORTED')
@@ -958,7 +1015,22 @@ export function registerDeskTools(ctx, {
         }
         if (Array.isArray(args.args)) payload.args = args.args.map(String)
         if (typeof args.minimize === 'boolean') payload.minimize = args.minimize
-        const launch = await hostCua.callCapability('workspace.launch', payload)
+        let launch
+        try {
+          launch = await hostCua.callCapability('workspace.launch', payload)
+        } catch (err) {
+          // gui-kit 在「应用起来了但认不出新窗口」时抛 CAPTURE_INVALID。
+          // 这是启动成功、识别失败：按描述诚实回 target:null，不当成没事发生。
+          if (mapCode(err?.code) === 'CAPTURE_INVALID') {
+            return {
+              ok: true,
+              target: null,
+              launch: null,
+              message: '应用起来了，但没认出新窗口。',
+            }
+          }
+          throw err
+        }
         const target = asObject(launch?.target)
           ? summaryOf(normalizeTarget(launch.target))
           : null
@@ -1080,6 +1152,8 @@ export function registerDeskTools(ctx, {
 
   return () => {
     try { foregroundWatcher?.stop?.() } catch { /* ignore */ }
+    // 停掉还在跑的帧流；dispose 不等待结果，但请求已经发出。
+    if (framesId) void stopFramesQuietly()
     for (const dispose of disposers) {
       try { dispose?.() } catch { /* ignore */ }
     }

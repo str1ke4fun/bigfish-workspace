@@ -148,11 +148,16 @@ const SECOND = {
 }
 
 /** gui-kit 后端替身：只记录能力调用，不打开 socket。 */
-function makeGuiKitHost({ mode = 'managed', hostCua = {}, visual, displays } = {}) {
+function makeGuiKitHost({
+  mode = 'managed', hostCua = {}, visual, displays, listDisplays, leaseError = false,
+} = {}) {
   const calls = []
   const client = {
     async state() { return { ok: true, driver: null, leases: { active: 1, total: 1 }, claims: 0 } },
-    async createLease(spec) { return { lease: { id: 'lse_1', mode: spec.mode }, secret: 'secret' } },
+    async createLease(spec) {
+      if (leaseError) throw codedError('GUI_KIT_UNAVAILABLE')
+      return { lease: { id: 'lse_1', mode: spec.mode }, secret: 'secret' }
+    },
     async revokeLease() { return { ok: true } },
     async setDriver() { return { ok: true } },
     async visual() {
@@ -173,7 +178,7 @@ function makeGuiKitHost({ mode = 'managed', hostCua = {}, visual, displays } = {
     root: '/tmp/host-cua-test',
     config: { hostCua: { backend: 'gui-kit', ...hostCua } },
     createGuiKitClient: () => client,
-    listDisplays: async () => displays ?? [PRIMARY, SECOND],
+    listDisplays: listDisplays ?? (async () => displays ?? [PRIMARY, SECOND]),
   })
   return { svc, calls }
 }
@@ -203,6 +208,11 @@ test('callCapability：observe 只放行只读能力，managed 才放行动作',
   const snapshot = await svc.callCapability('observe.snapshot', { target: { kind: 'window', pid: 22, windowId: 11 } }, { allowObserve: true })
   assert.equal(snapshot.ok, true)
   assert.equal(calls.at(-1)[0], 'observe.snapshot')
+
+  // 帧流也是只读能力：observe 租约可以 start。
+  const frames = await svc.callCapability('frames.start', { target: { kind: 'window', pid: 22, windowId: 11 } }, { allowObserve: true })
+  assert.equal(frames.ok, true)
+  assert.equal(calls.at(-1)[0], 'frames.start')
 
   await assert.rejects(
     () => svc.callCapability('observe.snapshot', {}, { allowObserve: false }),
@@ -276,4 +286,31 @@ test('deskStatus 默认 profile=assist、session 为空、display 回退主屏',
   assert.deepEqual(state.session, { id: '', title: '' })
   assert.equal(state.display.id, PRIMARY.id)
   assert.equal(state.lastTarget, null)
+})
+
+test('callCapability：observe 本地授权在但租约没签发时是 LEASE_REQUIRED', async () => {
+  const { svc } = makeGuiKitHost({ leaseError: true })
+  const started = await svc.setMode({ mode: 'observe', actor: 'workbench' })
+  assert.equal(started.ok, true)
+  assert.equal(svc.status().mode, 'observe')
+  await assert.rejects(
+    () => svc.callCapability('observe.snapshot', {}, { allowObserve: true }),
+    (err) => err.code === 'LEASE_REQUIRED',
+  )
+})
+
+test('deskStatus 复用调用方传入的显示器列表，不重复枚举', async () => {
+  let listCalls = 0
+  const { svc } = makeGuiKitHost({
+    listDisplays: async () => { listCalls += 1; return [PRIMARY] },
+  })
+  await svc.setMode({ mode: 'observe', actor: 'workbench' })
+
+  const reused = await svc.deskStatus({ displays: [PRIMARY] })
+  assert.equal(listCalls, 0)
+  assert.equal(reused.display.id, PRIMARY.id)
+
+  const fetched = await svc.deskStatus()
+  assert.equal(listCalls, 1)
+  assert.equal(fetched.display.id, PRIMARY.id)
 })

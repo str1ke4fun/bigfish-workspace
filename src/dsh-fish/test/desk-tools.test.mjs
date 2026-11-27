@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { registerDeskTools } from '../lib/desk-tools.js'
+import { DEFAULT_POWERSHELL_EXE } from '../lib/displays.js'
 
 const PRIMARY = {
   id: '\\\\.\\DISPLAY1',
@@ -97,6 +98,7 @@ function makeHost({
 function setup(host, {
   listDisplays = async () => [PRIMARY],
   probe = null,
+  startWatcher,
   config = {},
   deps = {},
 } = {}) {
@@ -124,6 +126,7 @@ function setup(host, {
       },
       listDisplays,
       probe,
+      ...(startWatcher ? { startWatcher } : {}),
       ...deps,
     },
   )
@@ -351,4 +354,132 @@ test('desk_act 拒绝凭据形态的文字，不转发', async () => {
   assert.equal(out.ok, false)
   assert.equal(out.code, 'INPUT_DENIED')
   assert.ok(!host.calls.some((call) => call.name === 'act.type'))
+})
+
+test('前台 watcher 用 WSL interop 的绝对 powershell 路径（配置可覆盖）', async () => {
+  const started = []
+  const host = makeHost({ caps: { 'targets.list': async () => [codeWindow()] } })
+  const first = setup(host, {
+    startWatcher: (opts) => { started.push(opts); return { stop() {} } },
+  })
+  const out = await first.defs.get('desk_look').execute({ frontmost: true }, {})
+  assert.equal(out.code, 'TARGET_REQUIRED')
+  assert.equal(started.length, 1)
+  assert.equal(started[0].powershellExe, DEFAULT_POWERSHELL_EXE)
+
+  const second = setup(makeHost({ caps: { 'targets.list': async () => [codeWindow()] } }), {
+    startWatcher: (opts) => { started.push(opts); return { stop() {} } },
+    config: { presence: { powershellExe: '/custom/powershell.exe' } },
+  })
+  await second.defs.get('desk_look').execute({ frontmost: true }, {})
+  assert.equal(started[1].powershellExe, '/custom/powershell.exe')
+})
+
+test('desk_state 没有 probe 样本时 frontmost 为 null，不猜窗口', async () => {
+  const host = makeHost({ targets: [codeWindow()] })
+  const { defs } = setup(host, { probe: { sample: () => null } })
+  const out = await defs.get('desk_state').execute({}, {})
+  assert.equal(out.ok, true)
+  assert.equal(out.frontmost, null)
+  assert.doesNotMatch(out.text, /前台/)
+})
+
+test('配置了托管屏但枚举失败：目标解析 fail closed，desk_state 不带窗口', async () => {
+  const host = makeHost({ caps: { 'targets.list': async () => [codeWindow()] } })
+  const { defs } = setup(host, {
+    listDisplays: async () => { throw new Error('no displays') },
+    config: { hostCua: { display: '\\\\.\\DISPLAY2' } },
+    probe: { sample: () => null },
+  })
+
+  const look = await defs.get('desk_look').execute({ app: 'Code.exe' }, {})
+  assert.equal(look.ok, false)
+  assert.equal(look.code, 'DISPLAY_ENUM_FAILED')
+  assert.ok(!host.calls.some((call) => call.name === 'targets.list'))
+
+  const state = await defs.get('desk_state').execute({}, {})
+  assert.equal(state.ok, true)
+  assert.equal(state.displaysError, 'DISPLAY_ENUM_FAILED')
+  assert.deepEqual(state.windows, [])
+})
+
+test('desk_watch start/next/stop，重新 start 先停旧流，dispose 也停', async () => {
+  const calls = []
+  let nextId = 1
+  const host = makeHost({
+    caps: {
+      'targets.list': async () => [codeWindow()],
+      'frames.start': async (args) => {
+        const framesId = `f${nextId++}`
+        calls.push(['start', framesId, args])
+        return { framesId, fps: args.fps }
+      },
+      'frames.next': async (args) => {
+        calls.push(['next', args.framesId, args.sinceSeq])
+        return { seq: 2 }
+      },
+      'frames.stop': async (args) => {
+        calls.push(['stop', args.framesId])
+        return { ok: true }
+      },
+    },
+  })
+  const { defs, off } = setup(host)
+
+  const start1 = await defs.get('desk_watch').execute({ action: 'start', app: 'Code.exe', fps: 2 }, {})
+  assert.equal(start1.ok, true)
+  assert.equal(start1.framesId, 'f1')
+  assert.deepEqual(start1.frames.fps, 2)
+
+  const next = await defs.get('desk_watch').execute({ action: 'next', sinceSeq: 1 }, {})
+  assert.equal(next.ok, true)
+  assert.equal(next.framesId, 'f1')
+
+  const start2 = await defs.get('desk_watch').execute({ action: 'start', app: 'Code.exe' }, {})
+  assert.equal(start2.framesId, 'f2')
+  assert.deepEqual(calls.filter((c) => c[0] === 'stop'), [['stop', 'f1']])
+
+  const stopped = await defs.get('desk_watch').execute({ action: 'stop' }, {})
+  assert.equal(stopped.ok, true)
+  assert.equal(stopped.framesId, 'f2')
+
+  await defs.get('desk_watch').execute({ action: 'start', app: 'Code.exe' }, {})
+  off()
+  assert.ok(calls.some((c) => c[0] === 'stop' && c[1] === 'f3'))
+})
+
+test('desk_open 在 gui-kit 认不出新窗口时诚实返回 target:null', async () => {
+  const host = makeHost({
+    caps: { 'workspace.launch': async () => { throw coded('CAPTURE_INVALID') } },
+  })
+  const { defs } = setup(host)
+  const out = await defs.get('desk_open').execute({ app: 'notepad.exe' }, {})
+  assert.equal(out.ok, true)
+  assert.equal(out.target, null)
+  assert.match(out.message, /没认出新窗口/)
+})
+
+test('desk_act：非数组 modifiers 与 null 坐标都拒绝，不转发', async () => {
+  const host = makeHost({
+    caps: {
+      'targets.list': async () => [codeWindow()],
+      'act.key': async () => ({ ok: true }),
+      'act.click': async () => ({ ok: true }),
+      'observe.snapshot': async () => ({ snapshotId: 's', elements: [] }),
+    },
+  })
+  const { defs } = setup(host)
+  const key = await defs.get('desk_act').execute({
+    app: 'Code.exe', action: { type: 'key', key: 'enter', modifiers: 'ctrl' },
+  }, {})
+  assert.equal(key.ok, false)
+  assert.equal(key.code, 'BAD_ARGS')
+
+  const click = await defs.get('desk_act').execute({
+    app: 'Code.exe', action: { type: 'click', x: null, y: null },
+  }, {})
+  assert.equal(click.ok, false)
+  assert.equal(click.code, 'BAD_ARGS')
+  assert.ok(!host.calls.some((call) => call.name === 'act.key'))
+  assert.ok(!host.calls.some((call) => call.name === 'act.click'))
 })

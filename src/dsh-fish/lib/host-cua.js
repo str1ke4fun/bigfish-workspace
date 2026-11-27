@@ -445,18 +445,23 @@ export function createHostCua({
 
   /**
    * 当前托管屏：配置里的 `display`（对象或 id 字符串）优先，否则主屏。
-   * 枚举失败只影响这一个字段，不能让整个状态接口失败。
+   * `known` 是调用方已经枚举好的列表（desk_state 复用一次枚举），空数组
+   * 表示「已经枚举过但拿不到」，不能再偷偷枚举第二次。
    */
-  async function displayOf() {
+  async function displayOf(known) {
     const wanted = cfg.display
     if (wanted && typeof wanted === 'object' && !Array.isArray(wanted)) return wanted
     const id = typeof wanted === 'string' ? wanted.trim() : ''
-    let list = []
-    try {
-      list = await listDisplaysFn()
-    } catch (err) {
-      log(`[host-cua] 显示器枚举失败：${String(err?.message ?? err).slice(0, 200)}`)
-      return null
+    let list
+    if (Array.isArray(known)) {
+      list = known
+    } else {
+      try {
+        list = await listDisplaysFn()
+      } catch (err) {
+        log(`[host-cua] 显示器枚举失败：${String(err?.message ?? err).slice(0, 200)}`)
+        return null
+      }
     }
     const rows = Array.isArray(list) ? list : []
     if (id) {
@@ -490,10 +495,11 @@ export function createHostCua({
   /**
    * Desk 状态：在 status() 之上补 profile/session/display/视觉/最近目标。
    * 异步只因为显示器枚举和 /control/visual 是 I/O；授权判断仍走同步 status()。
+   * 调用方传入 `displays` 时复用那份列表，避免 desk_state 一次调用枚举两次。
    */
-  async function deskStatus() {
+  async function deskStatus({ displays } = {}) {
     const base = status()
-    const [display, view] = await Promise.all([displayOf(), visual()])
+    const [display, view] = await Promise.all([displayOf(displays), visual()])
     return {
       ...base,
       profile: profileOf(),
