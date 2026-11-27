@@ -105,13 +105,14 @@ test('windows：托管屏交集 ≥50% 过滤，managed 跟随屏幕', () => {
   assert.equal(noDisplay.windows[0].managed, false)
 })
 
-test('windows：按 lastActionAt || at 倒序，最多 8 个', () => {
+test('windows：按 max(at, lastActionAt) 倒序（最近看到优先），最多 8 个', () => {
   const display = { ...PRIMARY, bounds: { x: 0, y: 0, width: 1000, height: 1000 } }
   const ordered = buildDeskState({
     displays: [display],
     visual: visual([
-      window({ windowId: 1, at: 500, lastActionAt: 0 }),
-      window({ windowId: 2, at: 999, lastActionAt: 400 }),
+      // 刚看到但上次动作较早：旧公式 lastActionAt || at 会把它排到后面。
+      window({ windowId: 1, at: 1000, lastActionAt: 100 }),
+      window({ windowId: 2, at: 500, lastActionAt: 200 }),
     ]),
   })
   assert.deepEqual(ordered.windows.map((w) => w.windowId), [1, 2])
@@ -126,32 +127,55 @@ test('windows：按 lastActionAt || at 倒序，最多 8 个', () => {
   assert.deepEqual(capped.windows.map((w) => w.windowId), [10, 9, 8, 7, 6, 5, 4, 3])
 })
 
-test('input：deny 列表大小写不敏感，其余 allow（兼容 apps 对象/数组两种形态）', () => {
+test('input：apps[].input 优先、显式 input 覆盖、未知应用默认 deny', () => {
   const display = { ...PRIMARY, bounds: { x: 0, y: 0, width: 1000, height: 1000 } }
   const state = buildDeskState({
-    hostCua: { apps: { allow: ['Code.exe'], deny: ['Weixin.exe'] } },
+    hostCua: {
+      apps: [
+        { app: 'Code.exe', detail: 'full', input: 'allow' },
+        { app: 'Weixin.exe', detail: 'full', input: 'deny' },
+      ],
+    },
     displays: [display],
     visual: visual([
-      window({ windowId: 1, app: 'weixin.EXE', title: 'secret', detail: 'full' }),
-      window({ windowId: 2, app: 'Code.exe' }),
+      window({ windowId: 1, app: 'Code.exe' }),
+      window({ windowId: 2, app: 'Weixin.exe' }),
       window({ windowId: 3, app: 'notepad.exe' }),
     ]),
   })
-  assert.equal(byId(state.windows, 1).input, 'deny')
-  assert.equal(byId(state.windows, 1).title, HIDDEN_TITLE)
-  assert.equal(byId(state.windows, 2).input, 'allow')
-  assert.equal(byId(state.windows, 3).input, 'allow')
+  assert.equal(byId(state.windows, 1).input, 'allow')
+  assert.equal(byId(state.windows, 2).input, 'deny')
+  assert.equal(byId(state.windows, 3).input, 'deny', '未知应用不能放大成 allow')
 
-  // 现有 host-cua status 的 apps 是数组，deny 在顶层。
-  const arrayForm = buildDeskState({
+  // 显式 hostCua.input 覆盖 apps[].input，且大小写不敏感。
+  const explicit = buildDeskState({
+    hostCua: {
+      apps: [{ app: 'Code.exe', detail: 'full', input: 'deny' }],
+      input: { 'CODE.EXE': 'allow' },
+    },
+    displays: [display],
+    visual: visual([window({ windowId: 1, app: 'Code.exe' })]),
+  })
+  assert.equal(explicit.windows[0].input, 'allow')
+
+  // 没有可读的 input 表时，deny 列表兜底。
+  const denied = buildDeskState({
     hostCua: { apps: ['Code.exe'], deny: ['Weixin.exe'] },
     displays: [display],
     visual: visual([window({ windowId: 1, app: 'Weixin.exe' })]),
   })
-  assert.equal(arrayForm.windows[0].input, 'deny')
+  assert.equal(denied.windows[0].input, 'deny')
+
+  // 现有 host-cua status 的 apps 也可以是纯字符串列表；未知档位仍是 deny。
+  const strings = buildDeskState({
+    hostCua: { apps: ['Code.exe'] },
+    displays: [display],
+    visual: visual([window({ windowId: 1, app: 'Code.exe' })]),
+  })
+  assert.equal(strings.windows[0].input, 'deny')
 })
 
-test('标题：detail none/app 或 deny 应用隐藏，full/image 保留', () => {
+test('标题：detail structure/none/app 或 deny 应用隐藏，full/image 保留', () => {
   const display = { ...PRIMARY, bounds: { x: 0, y: 0, width: 1000, height: 1000 } }
   const state = buildDeskState({
     hostCua: { apps: { allow: [], deny: ['Bad.exe'] } },
@@ -163,6 +187,7 @@ test('标题：detail none/app 或 deny 应用隐藏，full/image 保留', () =>
       window({ windowId: 4, title: 'visible-image', detail: 'image' }),
       window({ windowId: 5, app: 'Bad.exe', title: 'denied', detail: 'full' }),
       window({ windowId: 6, title: HIDDEN_TITLE, detail: 'full' }),
+      window({ windowId: 7, title: 'hidden-structure', detail: 'structure' }),
     ]),
   })
   assert.equal(byId(state.windows, 1).title, HIDDEN_TITLE)
@@ -171,6 +196,7 @@ test('标题：detail none/app 或 deny 应用隐藏，full/image 保留', () =>
   assert.equal(byId(state.windows, 4).title, 'visible-image')
   assert.equal(byId(state.windows, 5).title, HIDDEN_TITLE)
   assert.equal(byId(state.windows, 6).title, HIDDEN_TITLE)
+  assert.equal(byId(state.windows, 7).title, HIDDEN_TITLE)
 })
 
 test('frontmost：hostCua.frontmost 优先（同样脱敏），否则首个 onScreen 且未最小化', () => {
@@ -309,6 +335,33 @@ test('window 映射保留身份、窗口字段与空 pid', () => {
     claimedBy: 'lse_9',
     taskId: 'task-2',
     detail: 'image',
-    input: 'allow',
+    input: 'deny',
   })
+})
+
+test('malformed 输入不抛错：非对象 visual/displays/screen/tasks 与坏 targets', () => {
+  const state = buildDeskState({ visual: 42, displays: 'x', screen: 'x', tasks: 'x' })
+  assert.equal(state.display, null)
+  assert.deepEqual(state.windows, [])
+  assert.deepEqual(state.candidates, [])
+  assert.deepEqual(state.tasks, [])
+  assert.equal(state.screen, null)
+
+  const rows = buildDeskState({
+    displays: [],
+    visual: {
+      targets: [null, 3, window({
+        windowId: 4,
+        app: 'A.exe',
+        title: 'kept',
+        detail: 'full',
+        bounds: { x: 0, y: 0, width: 10, height: 10 },
+      })],
+      candidates: 'x',
+    },
+  })
+  assert.equal(rows.windows.length, 1)
+  assert.equal(rows.windows[0].windowId, 4)
+  assert.equal(rows.windows[0].title, 'kept')
+  assert.deepEqual(rows.candidates, [])
 })

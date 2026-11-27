@@ -24,11 +24,11 @@ import { normalizeAppKey } from './host-cua-detail.js'
 export const HIDDEN_TITLE = '[标题已隐藏]'
 
 /** detail 只到「应用名」级别的窗口不暴露标题。 */
-export const HIDDEN_DETAILS = Object.freeze(['none', 'app'])
+export const HIDDEN_DETAILS = Object.freeze(['structure', 'none', 'app'])
 
 export const WINDOW_LIMIT = 8
 
-function asObject(value) {
+export function asObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null
 }
 
@@ -37,7 +37,7 @@ function finiteOr(value, fallback) {
   return Number.isFinite(number) ? number : fallback
 }
 
-function cloneBounds(raw) {
+export function cloneBounds(raw) {
   if (!raw || typeof raw !== 'object') return null
   const x = Number(raw.x)
   const y = Number(raw.y)
@@ -58,20 +58,44 @@ function normalizeAppList(list) {
   return out
 }
 
+/** 把显式 input 配置（`{ 'Code.exe': 'allow' }`）归一成 app key → allow/deny。 */
+function normalizeInputMap(map) {
+  const source = asObject(map)
+  const out = {}
+  if (!source) return out
+  for (const [name, value] of Object.entries(source)) {
+    const key = normalizeAppKey(name)
+    const input = String(value ?? '')
+    if (key && (input === 'allow' || input === 'deny')) out[key] = input
+  }
+  return out
+}
+
 /**
  * 解析应用策略。兼容两种现状：
  *   - DeskSession 形态：`apps: { allow:[], deny:[] }`；
- *   - 现有 host-cua status：`apps` 是允许列表（字符串或 `{app,detail,input}`），
- *     拒绝列表在顶层 `deny`。
- * 只回答「被 deny 的应用」，allow 列表不在这里做准入判断——那属于 desk 工具。
+ *   - 现有 host-cua status：`apps` 是应用条目列表（字符串或
+ *     `{app,detail,input}`），拒绝列表在顶层 `deny`。
+ *
+ * `inputs` 是大小写不敏感的 app→allow/deny 表：先取 `apps[].input`，再由
+ * 显式 `hostCua.input` 覆盖。allow 列表本身不做准入判断——那属于 desk 工具；
+ * 这里只回答「这个应用的输入档位」和「是否被 deny」。
  */
 export function appPolicy(hostCua) {
   const source = asObject(hostCua) ?? {}
   const apps = source.apps
   let allow = []
   let deny = []
+  const inputs = {}
   if (Array.isArray(apps)) {
     allow = normalizeAppList(apps)
+    for (const item of apps) {
+      const entry = asObject(item)
+      if (!entry) continue
+      const key = normalizeAppKey(entry.app)
+      const input = String(entry.input ?? '')
+      if (key && (input === 'allow' || input === 'deny')) inputs[key] = input
+    }
   } else if (asObject(apps)) {
     allow = normalizeAppList(apps.allow)
     deny = normalizeAppList(apps.deny)
@@ -84,7 +108,8 @@ export function appPolicy(hostCua) {
     seen.add(key)
     return true
   })
-  return { allow, deny }
+  Object.assign(inputs, normalizeInputMap(source.input))
+  return { allow, deny, inputs }
 }
 
 function isDeniedApp(app, policy) {
@@ -95,7 +120,21 @@ function isDeniedApp(app, policy) {
 }
 
 /**
- * 共享的标题脱敏：detail 到 `none`/`app`，或应用在 deny 列表中时隐藏。
+ * 解析应用的输入档位。优先级：显式 input 表 → deny 列表 → 默认 deny。
+ * 默认值必须是 deny：漏配或快照缺字段时不能把输入权限放大成 allow。
+ */
+export function inputForApp(app, policy) {
+  const key = normalizeAppKey(app)
+  if (!key) return 'deny'
+  const mapped = policy?.inputs?.[key]
+  if (mapped === 'allow' || mapped === 'deny') return mapped
+  if (isDeniedApp(app, policy)) return 'deny'
+  return 'deny'
+}
+
+/**
+ * 共享的标题脱敏：detail 到 `structure`/`none`/`app`，或应用在 deny 列表中时
+ * 隐藏。`structure` 与 gui-kit 自己的隐藏集合一致，防止缺字段的快照漏标题。
  * 已经等于 `[标题已隐藏]` 的输入原样返回。
  */
 export function maskTitle(title, { detail, app, policy } = {}) {
@@ -146,7 +185,7 @@ function projectDisplay(entry) {
 }
 
 function stampOf(target) {
-  return finiteOr(target?.lastActionAt, 0) || finiteOr(target?.at, 0) || 0
+  return Math.max(finiteOr(target?.at, 0), finiteOr(target?.lastActionAt, 0))
 }
 
 function projectWindow(target, managed, policy) {
@@ -164,7 +203,7 @@ function projectWindow(target, managed, policy) {
     claimedBy: target.claimedBy ?? null,
     taskId: target.taskId ?? null,
     detail,
-    input: isDeniedApp(app, policy) ? 'deny' : 'allow',
+    input: inputForApp(app, policy),
   }
 }
 
@@ -217,7 +256,7 @@ function projectCandidate(candidate, policy) {
     reason: String(candidate.reason ?? ''),
     detail,
     input: candidate.input === undefined || candidate.input === null
-      ? (isDeniedApp(app, policy) ? 'deny' : 'allow')
+      ? inputForApp(app, policy)
       : String(candidate.input),
     claimed: Boolean(candidate.claimed),
     firstSeen: finiteOr(candidate.firstSeen, 0),

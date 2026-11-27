@@ -81,19 +81,35 @@ test('title：大小写不敏感子串匹配', () => {
   assert.deepEqual(resolveTarget({ visual: vis, title: 'nothing' }), { code: 'TARGET_GONE' })
 })
 
-test('frontmost：优先返回 visual 中的完整窗口，找不到时返回传入对象', () => {
+test('frontmost：通过已过滤快照严格解析；无快照/过滤时才回退身份对象', () => {
   const vis = visual([win({ windowId: 2, pid: 20, app: 'chrome.exe', title: 'mail' })])
   const out = resolveTarget({ visual: vis, frontmost: { windowId: 2, pid: 20, app: 'chrome.exe', title: 'mail' } })
   assert.equal(out.target.windowId, 2)
   assert.equal(out.target.matchedBy, 'frontmost')
   assert.deepEqual(out.target.bounds, { x: 0, y: 0, width: 800, height: 600 })
 
-  const gone = resolveTarget({
+  // 有视觉快照但前台窗口不在其中（已关闭/移出）→ TARGET_GONE。
+  const stale = resolveTarget({
     visual: vis,
     frontmost: { windowId: 999, pid: 99, app: 'unknown.exe', title: 'x' },
   })
-  assert.equal(gone.target.windowId, 999)
-  assert.equal(gone.target.matchedBy, 'frontmost')
+  assert.deepEqual(stale, { code: 'TARGET_GONE' })
+
+  // 有托管屏过滤、前台窗口在屏外 → TARGET_GONE。
+  const offScreen = resolveTarget({
+    visual: visual([win({ windowId: 5, app: 'Outside.exe', bounds: { x: 800, y: 0, width: 600, height: 600 } })]),
+    display: DISPLAY,
+    frontmost: { windowId: 5, pid: 50, app: 'Outside.exe', title: 'x' },
+  })
+  assert.deepEqual(offScreen, { code: 'TARGET_GONE' })
+
+  // 完全没有快照/过滤：hostCua 的身份对象本身可用。
+  const identity = resolveTarget({
+    frontmost: { windowId: 999, pid: 99, app: 'unknown.exe', title: 'x' },
+  })
+  assert.equal(identity.target.windowId, 999)
+  assert.equal(identity.target.pid, 99)
+  assert.equal(identity.target.matchedBy, 'frontmost')
 })
 
 test('歧义：多个匹配返回 TARGET_AMBIGUOUS，choices 至多 8 个且按规则隐藏标题', () => {

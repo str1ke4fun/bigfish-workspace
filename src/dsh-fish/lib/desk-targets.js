@@ -10,11 +10,7 @@
  * `apps` 参数。纯函数，任何畸形输入都返回错误码而不是抛异常。
  */
 
-import { isInsideDisplay, maskTitle } from './desk-state.js'
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
-}
+import { asObject, cloneBounds, isInsideDisplay, maskTitle } from './desk-state.js'
 
 function hasText(value) {
   return typeof value === 'string' && value.trim() !== ''
@@ -23,16 +19,6 @@ function hasText(value) {
 function sameId(left, right) {
   if (left === null || left === undefined || right === null || right === undefined) return false
   return String(left) === String(right)
-}
-
-function cloneBounds(raw) {
-  if (!raw || typeof raw !== 'object') return null
-  const x = Number(raw.x)
-  const y = Number(raw.y)
-  const width = Number(raw.width)
-  const height = Number(raw.height)
-  if (![x, y, width, height].every((n) => Number.isFinite(n))) return null
-  return { x, y, width, height }
 }
 
 /** 取显式 windowId；也接受直接传数字/字符串的宽松写法。 */
@@ -105,8 +91,14 @@ function resolve(options) {
     const fmId = frontmost.windowId
     if (fmId === undefined || fmId === null) return { code: 'TARGET_GONE' }
     const matched = pool.find((window) => sameId(window.windowId, fmId))
-    // 视觉快照里没有该窗口时，hostCua 给的前台对象本身就是可用目标。
-    return { target: { ...(matched ?? frontmost), matchedBy: 'frontmost' } }
+    if (matched) return { target: { ...matched, matchedBy: 'frontmost' } }
+    // 有托管屏过滤或真实视觉快照时，快照就是唯一事实；前台窗口不在其中
+    // （移出托管屏或已关闭）只能算 TARGET_GONE。
+    const hasDisplay = asObject(options.display) && asObject(options.display.bounds)
+    const hasSnapshot = asObject(visual) && Array.isArray(visual.targets)
+    if (hasDisplay || hasSnapshot) return { code: 'TARGET_GONE' }
+    // 完全没有快照/过滤时，hostCua 给的前台身份本身仍是可用目标。
+    return { target: { ...frontmost, matchedBy: 'frontmost' } }
   }
 
   return { code: 'TARGET_REQUIRED' }
@@ -127,9 +119,5 @@ function resolve(options) {
  */
 export function resolveTarget(options) {
   if (!asObject(options)) return { code: 'TARGET_REQUIRED' }
-  try {
-    return resolve(options)
-  } catch {
-    return { code: 'TARGET_GONE' }
-  }
+  return resolve(options)
 }
