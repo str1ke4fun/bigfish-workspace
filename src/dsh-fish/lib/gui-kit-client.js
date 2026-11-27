@@ -70,6 +70,7 @@ function positiveMs(value, fallback) {
  *   revokeLease(id: string, options?: { timeoutMs?: number }): Promise<object>,
  *   setDriver(exe: string): Promise<object>,
  *   state(): Promise<object>,
+ *   visual(): Promise<object>,
  *   call(name: string, args?: object, options?: { timeoutMs?: number }): Promise<unknown>,
  * }}
  */
@@ -202,6 +203,14 @@ export function createGuiKitClient({
     return request('/control/state', { headers: controlHeaders() })
   }
 
+  /**
+   * 只读视觉快照（`GET /control/visual`）：targets/candidates/lastAction/
+   * leases。带控制 token，不需要租约——工作台和桌宠都要在托管前画状态。
+   */
+  async function visual() {
+    return request('/control/visual', { headers: controlHeaders() })
+  }
+
   async function call(name, args, { timeoutMs: callTimeout } = {}) {
     if (!secret) throw new GuiKitError('LEASE_REQUIRED', 'client has no lease secret')
     const data = await request('/call', {
@@ -213,5 +222,5 @@ export function createGuiKitClient({
     return data?.result
   }
 
-  return { health, createLease, revokeLease, setDriver, state, call }
+  return { health, createLease, revokeLease, setDriver, state, visual, call }
 }

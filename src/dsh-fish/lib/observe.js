@@ -894,7 +894,10 @@ export function registerObserve(ctx, deps = {}) {
       if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
       const svc = deps.hostCua
       if (!svc?.status) return send(res, 200, { ok: false, note: '宿主托管没在跑。' })
-      return send(res, 200, svc.status())
+      // deskStatus 多带 profile/session/display/视觉/最近目标；没有实现时退回
+      // 同步 status（旧注入/测试替身）。
+      const out = typeof svc.deskStatus === 'function' ? await svc.deskStatus() : svc.status()
+      return send(res, 200, out)
     }],
     // 显示器枚举：托管模式 off/observe/managed 都能读——屏幕清单不是租约能力。
     // 拿不到就如实回 ok:false，不编一份假列表。

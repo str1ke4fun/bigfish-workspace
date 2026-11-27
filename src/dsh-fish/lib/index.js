@@ -40,6 +40,7 @@ import { registerPresenceSpeak } from './presence-speak.js'
 import { registerLookScreen } from './look-screen.js'
 import { registerLookWindow } from './look-window.js'
 import { registerHostCuaTools } from './host-cua-tools.js'
+import { registerDeskTools } from './desk-tools.js'
 import { createPrintWindow } from './host-window.js'
 import { createHostCua } from './host-cua.js'
 import { createWorkState } from './work-state.js'
@@ -602,6 +603,16 @@ export function apply(ctx, baseConfig = {}) {
         () => registerHostCuaTools(ctx, {
           hostCua, root, config,
           guard: { looksLikeSecret, sanitizeForeign },
+          log: (...a) => logger.warn(...a),
+        }),
+        // Desk 高层工具：始终注册，host-cua off 时执行阶段 fail closed；
+        // 没有 load 分组，也不靠 her_tools 揭示。
+        () => registerDeskTools(ctx, {
+          hostCua,
+          root,
+          config,
+          guard: { looksLikeSecret, sanitizeForeign },
+          screen,
           log: (...a) => logger.warn(...a),
         }),
         // 工具目录：先只留常用工具，其余靠这个工具自己查、自己打开。

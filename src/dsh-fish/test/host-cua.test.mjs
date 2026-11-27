@@ -129,3 +129,151 @@ test('scrubEnv 去掉凭据与 DSH_*，保留其它变量', () => {
   assert.equal(env.PATH, '/usr/bin')
   assert.equal(env.WSL_INTEROP, 's')
 })
+
+const PRIMARY = {
+  id: '\\\\.\\DISPLAY1',
+  name: '主屏',
+  primary: true,
+  bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+  workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+  scaleFactor: 1,
+}
+const SECOND = {
+  id: '\\\\.\\DISPLAY2',
+  name: '\\\\.\\DISPLAY2',
+  primary: false,
+  bounds: { x: 1920, y: 0, width: 1280, height: 1024 },
+  workArea: { x: 1920, y: 0, width: 1280, height: 984 },
+  scaleFactor: 1,
+}
+
+/** gui-kit 后端替身：只记录能力调用，不打开 socket。 */
+function makeGuiKitHost({ mode = 'managed', hostCua = {}, visual, displays } = {}) {
+  const calls = []
+  const client = {
+    async state() { return { ok: true, driver: null, leases: { active: 1, total: 1 }, claims: 0 } },
+    async createLease(spec) { return { lease: { id: 'lse_1', mode: spec.mode }, secret: 'secret' } },
+    async revokeLease() { return { ok: true } },
+    async setDriver() { return { ok: true } },
+    async visual() {
+      return visual ?? {
+        ok: true,
+        targets: [{ windowId: 11, pid: 22, app: 'Code.exe', title: 'server.mjs', bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+        candidates: [{ windowId: 77, app: 'notepad.exe', status: 'allowed' }],
+        lastAction: null,
+        leases: [],
+      }
+    },
+    async call(name, args) {
+      calls.push([name, args])
+      return { ok: true, name, delivery: args?.delivery }
+    },
+  }
+  const svc = createHostCua({
+    root: '/tmp/host-cua-test',
+    config: { hostCua: { backend: 'gui-kit', ...hostCua } },
+    createGuiKitClient: () => client,
+    listDisplays: async () => displays ?? [PRIMARY, SECOND],
+  })
+  return { svc, calls }
+}
+
+function codedError(code) {
+  return Object.assign(new Error(code), { code })
+}
+
+test('callCapability：embedded 说 BACKEND_UNSUPPORTED，off 说 HOST_CUA_OFF', async () => {
+  const embedded = createHostCua({ root: '/tmp/host-cua-test', config: {} })
+  await assert.rejects(
+    () => embedded.callCapability('observe.snapshot', {}, { allowObserve: true }),
+    (err) => err.code === 'BACKEND_UNSUPPORTED',
+  )
+
+  const { svc } = makeGuiKitHost()
+  await assert.rejects(
+    () => svc.callCapability('observe.snapshot', {}, { allowObserve: true }),
+    (err) => err.code === 'HOST_CUA_OFF',
+  )
+})
+
+test('callCapability：observe 只放行只读能力，managed 才放行动作', async () => {
+  const { svc, calls } = makeGuiKitHost()
+  await svc.setMode({ mode: 'observe', actor: 'workbench' })
+
+  const snapshot = await svc.callCapability('observe.snapshot', { target: { kind: 'window', pid: 22, windowId: 11 } }, { allowObserve: true })
+  assert.equal(snapshot.ok, true)
+  assert.equal(calls.at(-1)[0], 'observe.snapshot')
+
+  await assert.rejects(
+    () => svc.callCapability('observe.snapshot', {}, { allowObserve: false }),
+    (err) => err.code === 'MODE_DENIED',
+  )
+  await assert.rejects(
+    () => svc.callCapability('act.click', { target: { kind: 'window', pid: 22, windowId: 11 } }, { allowObserve: true }),
+    (err) => err.code === 'MODE_DENIED',
+  )
+
+  await svc.setMode({ mode: 'managed', actor: 'workbench' })
+  const clicked = await svc.callCapability('act.click', { target: { kind: 'window', pid: 22, windowId: 11 } })
+  assert.equal(clicked.ok, true)
+  assert.equal(calls.at(-1)[0], 'act.click')
+  assert.equal(svc.status().actions.count, 1)
+})
+
+test('callCapability 不放大低层驱动工具白名单', async () => {
+  const { svc, calls } = makeGuiKitHost()
+  await svc.setMode({ mode: 'managed', actor: 'workbench' })
+  await svc.callCapability('workspace.launch', { app: 'notepad.exe' })
+  assert.equal(calls.at(-1)[0], 'workspace.launch')
+  await assert.rejects(
+    () => svc.call('workspace.launch', {}),
+    (err) => err.code === 'TOOL_NOT_ALLOWED',
+  )
+})
+
+test('visual：embedded/off 返回空快照，gui-kit 返回服务端视觉', async () => {
+  const embedded = createHostCua({ root: '/tmp/host-cua-test', config: {} })
+  assert.deepEqual(await embedded.visual(), { targets: [], candidates: [], lastAction: null, leases: [] })
+
+  const { svc } = makeGuiKitHost()
+  assert.deepEqual(await svc.visual(), { targets: [], candidates: [], lastAction: null, leases: [] })
+  await svc.setMode({ mode: 'managed', actor: 'workbench' })
+  const view = await svc.visual()
+  assert.equal(view.targets[0].windowId, 11)
+  assert.equal(view.candidates[0].status, 'allowed')
+})
+
+test('deskStatus 带 profile/session/display/视觉/最近目标；petState 同步带上', async () => {
+  const { svc } = makeGuiKitHost({
+    hostCua: {
+      profile: 'worker',
+      session: { id: 'sess-9', title: 'home' },
+      display: '\\\\.\\DISPLAY2',
+    },
+  })
+  await svc.setMode({ mode: 'managed', actor: 'workbench' })
+  svc.noteTarget({ windowId: 11, pid: 22, app: 'Code.exe', title: 'server.mjs' })
+
+  const state = await svc.deskStatus()
+  assert.equal(state.profile, 'worker')
+  assert.deepEqual(state.session, { id: 'sess-9', title: 'home' })
+  assert.equal(state.display.id, SECOND.id)
+  assert.equal(state.targets[0].windowId, 11)
+  assert.equal(state.candidates[0].windowId, 77)
+  assert.deepEqual(state.lastTarget, { windowId: 11, pid: 22, app: 'Code.exe', title: 'server.mjs' })
+
+  const pet = svc.petState()
+  assert.equal(pet.profile, 'worker')
+  assert.deepEqual(pet.session, { id: 'sess-9', title: 'home' })
+  assert.equal(pet.target.windowId, 11)
+})
+
+test('deskStatus 默认 profile=assist、session 为空、display 回退主屏', async () => {
+  const { svc } = makeGuiKitHost()
+  await svc.setMode({ mode: 'observe', actor: 'workbench' })
+  const state = await svc.deskStatus()
+  assert.equal(state.profile, 'assist')
+  assert.deepEqual(state.session, { id: '', title: '' })
+  assert.equal(state.display.id, PRIMARY.id)
+  assert.equal(state.lastTarget, null)
+})

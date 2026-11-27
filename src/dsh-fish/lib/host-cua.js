@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 import { createGuiKitClient as createGuiKitHttpClient } from './gui-kit-client.js'
 import { createHostCuaMode } from './host-cua-mode.js'
 import { createMcpStdioClient } from './mcp-stdio.js'
+import { listDisplays as defaultListDisplays } from './displays.js'
 import {
   DEFAULT_HOST_APPS, DEFAULT_HOST_DENY, isHostAppAllowed, winPathToWsl,
 } from './host-window.js'
@@ -31,6 +32,32 @@ import { readJson, writeAtomic } from './store.js'
 export const ALLOWED_DRIVER_TOOLS = Object.freeze([
   'list_windows', 'get_window_state', 'click', 'type_text', 'press_key',
 ])
+
+/**
+ * gui-kit 的只读能力：observe 租约也能调用。desk 工具把这张表当作
+ * `callCapability(..., { allowObserve: true })` 的许可；其余能力必须 managed。
+ * 这张表和 `ALLOWED_DRIVER_TOOLS` 是两件事——后者是低层驱动工具白名单，
+ * 不因为 desk 工具需要读视觉/帧流而放大。
+ */
+export const OBSERVE_CAPABILITIES = Object.freeze([
+  'targets.list',
+  'observe.snapshot',
+  'observe.find',
+  'observe.diff',
+  'observe.verify',
+  'frames.start',
+  'frames.next',
+  'frames.stop',
+  'web.state',
+  'web.snapshot',
+])
+
+const OBSERVE_CAPABILITY_SET = new Set(OBSERVE_CAPABILITIES)
+
+/** 空视觉快照：embedded/off 时绝不伪造窗口或候选。 */
+export function emptyVisual() {
+  return { targets: [], candidates: [], lastAction: null, leases: [] }
+}
 
 const INPUT_TOOLS = new Set(['click', 'type_text', 'press_key'])
 const DEFAULT_BUDGET = Object.freeze({ maxActions: 40, maxActionsPer10s: 8, maxTypedChars: 5000 })
@@ -101,6 +128,7 @@ function dayKey(ms) {
  * @param {Function} [opts.exists]
  * @param {Function} [opts.createClient]
  * @param {Function} [opts.createGuiKitClient]
+ * @param {Function} [opts.listDisplays] 显示器枚举（deskStatus 用；测试可注入）
  */
 export function createHostCua({
   root,
@@ -111,6 +139,7 @@ export function createHostCua({
   exists = existsSync,
   createClient = createMcpStdioClient,
   createGuiKitClient = createGuiKitHttpClient,
+  listDisplays: listDisplaysFn = defaultListDisplays,
 } = {}) {
   const cfg = config?.hostCua ?? {}
   const backend = cfg.backend === 'gui-kit' ? 'gui-kit' : 'embedded'
@@ -166,6 +195,8 @@ export function createHostCua({
   let stateRefreshing = false
   let stateTail = Promise.resolve()
   let revokeTail = Promise.resolve()
+  /** 最近一次 desk look/act/claim 的目标；只给状态展示，不参与授权。 */
+  let lastTarget = null
 
   function guiKitClient() {
     if (!guiKit) guiKit = createGuiKitClient({ url: guiKitUrl, token: guiKitToken() })
@@ -400,6 +431,90 @@ export function createHostCua({
     return out
   }
 
+  function profileOf() {
+    return typeof cfg.profile === 'string' && cfg.profile.trim() ? cfg.profile.trim() : 'assist'
+  }
+
+  function sessionOf() {
+    const raw = cfg.session
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { id: String(raw.id ?? ''), title: String(raw.title ?? '') }
+    }
+    return { id: '', title: '' }
+  }
+
+  /**
+   * 当前托管屏：配置里的 `display`（对象或 id 字符串）优先，否则主屏。
+   * 枚举失败只影响这一个字段，不能让整个状态接口失败。
+   */
+  async function displayOf() {
+    const wanted = cfg.display
+    if (wanted && typeof wanted === 'object' && !Array.isArray(wanted)) return wanted
+    const id = typeof wanted === 'string' ? wanted.trim() : ''
+    let list = []
+    try {
+      list = await listDisplaysFn()
+    } catch (err) {
+      log(`[host-cua] 显示器枚举失败：${String(err?.message ?? err).slice(0, 200)}`)
+      return null
+    }
+    const rows = Array.isArray(list) ? list : []
+    if (id) {
+      const matched = rows.find((entry) => String(entry?.id ?? '') === id)
+      if (matched) return matched
+    }
+    return rows.find((entry) => entry?.primary === true) ?? null
+  }
+
+  /**
+   * 只读视觉快照。embedded 或 off 永远返回空快照；gui-kit 不可达时也返回
+   * 空快照并记一次日志——状态接口不该因为画不了边框而整体失败。
+   */
+  async function visual() {
+    if (backend !== 'gui-kit' || mode.status().mode === 'off') return emptyVisual()
+    try {
+      const data = await guiKitClient().visual()
+      const source = data && typeof data === 'object' ? data : {}
+      return {
+        targets: Array.isArray(source.targets) ? source.targets : [],
+        candidates: Array.isArray(source.candidates) ? source.candidates : [],
+        lastAction: source.lastAction ?? null,
+        leases: Array.isArray(source.leases) ? source.leases : [],
+      }
+    } catch (err) {
+      log(`[host-cua] gui-kit 视觉快照读取失败：${guiKitCode(err)}`)
+      return emptyVisual()
+    }
+  }
+
+  /**
+   * Desk 状态：在 status() 之上补 profile/session/display/视觉/最近目标。
+   * 异步只因为显示器枚举和 /control/visual 是 I/O；授权判断仍走同步 status()。
+   */
+  async function deskStatus() {
+    const base = status()
+    const [display, view] = await Promise.all([displayOf(), visual()])
+    return {
+      ...base,
+      profile: profileOf(),
+      session: sessionOf(),
+      display,
+      candidates: view.candidates,
+      targets: view.targets,
+      lastTarget,
+    }
+  }
+
+  function noteTarget(target) {
+    if (!target || typeof target !== 'object') return
+    lastTarget = {
+      windowId: target.windowId ?? null,
+      pid: target.pid ?? null,
+      app: String(target.app ?? ''),
+      title: String(target.title ?? ''),
+    }
+  }
+
   function petState() {
     const s = status()
     return {
@@ -409,6 +524,9 @@ export function createHostCua({
       driverConnected: Boolean(s.driver?.connected),
       actionCount: s.actions.count,
       lastActionAt: s.actions.lastAt,
+      profile: profileOf(),
+      session: sessionOf(),
+      target: lastTarget,
     }
   }
 
@@ -829,6 +947,73 @@ export function createHostCua({
     )
   }
 
+  /**
+   * 直接调用一个 gui-kit 能力。desk_* 工具用它，而不是把高层需求硬塞进
+   * 五个驱动工具白名单。
+   *
+   * 闸门：
+   *   - 只有 gui-kit 后端；embedded 明说 BACKEND_UNSUPPORTED，不假装有 lease；
+   *   - 模式 off → HOST_CUA_OFF；没有活动租约 → LEASE_REQUIRED；
+   *   - `allowObserve` 只对 `OBSERVE_CAPABILITIES` 生效；其余能力（act/claim/
+   *     workspace/release）必须 managed；
+   *   - 每次调用写审计；服务不可达/租约死亡仍 fail closed。
+   */
+  function callCapability(name, args = {}, { allowObserve = false, timeoutMs } = {}) {
+    const capability = String(name ?? '').trim()
+    if (!capability) {
+      return Promise.reject(Object.assign(new Error('BAD_ARGS'), { code: 'BAD_ARGS' }))
+    }
+    if (backend !== 'gui-kit') {
+      return Promise.reject(Object.assign(new Error('gui-kit backend required'), { code: 'BACKEND_UNSUPPORTED' }))
+    }
+    const currentMode = mode.status().mode
+    if (currentMode === 'off') {
+      return Promise.reject(Object.assign(new Error('托管模式没开'), { code: 'HOST_CUA_OFF' }))
+    }
+    if (!activeLeaseId) {
+      return Promise.reject(Object.assign(new Error('没有活动租约'), { code: 'LEASE_REQUIRED' }))
+    }
+    const observeRead = allowObserve === true && OBSERVE_CAPABILITY_SET.has(capability)
+    if (!observeRead && currentMode !== 'managed') {
+      return Promise.reject(Object.assign(new Error('这个能力要托管模式'), { code: 'MODE_DENIED' }))
+    }
+
+    const isInput = /^act\./.test(capability)
+      || /^web\.(click|type|select|upload|dialog)$/.test(capability)
+    const started = now()
+    const run = async () => {
+      const value = await guiKitClient().call(capability, args ?? {}, { timeoutMs })
+      if (isInput) {
+        actions.count += 1
+        if (capability === 'act.type') actions.typedChars += String(args?.text ?? '').length
+        actions.lastAt = now()
+      }
+      return value
+    }
+    const result = callTail.then(run, run)
+    callTail = result.then(() => undefined, () => undefined)
+    return result.then(
+      (value) => {
+        void audit({ kind: 'call', tool: capability, ok: true, code: '', ms: now() - started })
+        return value
+      },
+      (err) => {
+        const code = guiKitCode(err)
+        void audit({ kind: 'call', tool: capability, ok: false, code, ms: now() - started })
+        if (code === 'GUI_KIT_UNAVAILABLE' || code === 'LEASE_REQUIRED' || code === 'LEASE_EXPIRED') {
+          activeLeaseId = ''
+          serviceState = null
+          serviceStateAt = 0
+          serviceOutage = code === 'GUI_KIT_UNAVAILABLE'
+          lastError = code
+          try { mode.setMode({ mode: 'off', actor: 'system' }) } catch { /* ignore */ }
+          phase = 'error'
+        }
+        throw err
+      },
+    )
+  }
+
   async function setMode({ mode: next, actor = '' } = {}) {
     if (disposed) return { ok: false, code: 'DISPOSED', status: status() }
     if (backend === 'gui-kit') return setModeGuiKit({ next, actor })
@@ -929,9 +1114,13 @@ export function createHostCua({
 
   return {
     status,
+    deskStatus,
     setMode,
     authorize: (need) => mode.authorize(need),
     call,
+    callCapability,
+    visual,
+    noteTarget,
     refreshRegistration,
     petState,
     dispose,
