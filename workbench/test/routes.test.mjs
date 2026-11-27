@@ -134,7 +134,7 @@ test('桌宠氛围策略走 fish 上游：GET P1、POST P2', () => {
   assert.equal(route.maxBody, 64 * 1024)
 })
 
-test('host-cua 路由只开状态读与模式写', () => {
+test('host-cua 路由只开状态/桌面读与模式/策略写', () => {
   const status = ROUTES.find((r) => r.path === 'host-cua/status')
   assert.equal(status.methods.GET, 'P1')
   assert.equal(status.upstream, 'fish')
@@ -143,4 +143,21 @@ test('host-cua 路由只开状态读与模式写', () => {
   assert.equal(mode.upstream, 'fish')
   assert.equal(mode.sideEffect, true)
   assert.equal(mode.maxBody, 64 * 1024)
+
+  // 桌面只读：视觉快照与显示器列表都是 GET P1，不暴露写方法。
+  for (const p of ['host-cua/visual', 'host-cua/displays']) {
+    const route = ROUTES.find((r) => r.path === p)
+    assert.ok(route, `${p} 应存在`)
+    assert.deepEqual(route.methods, { GET: 'P1' }, `${p} methods`)
+    assert.equal(route.upstream, 'fish', p)
+    assert.equal(route.methods.POST, undefined, `${p} 不应开放 POST`)
+  }
+
+  // 策略写路由先占位 P2，等待 Task 7 接上游；保持同源校验与 body 上限。
+  const policy = ROUTES.find((r) => r.path === 'host-cua/policy')
+  assert.ok(policy, 'host-cua/policy 应存在')
+  assert.deepEqual(policy.methods, { POST: 'P2' })
+  assert.equal(policy.upstream, 'fish')
+  assert.equal(policy.sideEffect, true)
+  assert.equal(policy.maxBody, 64 * 1024)
 })

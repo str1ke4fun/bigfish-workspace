@@ -35,6 +35,10 @@ export const ROUTES = [
   // 宿主托管：状态只读，开关是工作台写操作；桌宠用同一路由只能 off。
   { path: 'host-cua/status', methods: { GET: 'P1' }, upstream: 'fish' },
   { path: 'host-cua/mode', methods: { POST: 'P2' }, upstream: 'fish', maxBody: 64 * 1024, sideEffect: true },
+  // 桌面只读：视觉快照与显示器列表；策略写入先占 P2 白名单，上游由 UI 任务接入。
+  { path: 'host-cua/visual', methods: { GET: 'P1' }, upstream: 'fish' },
+  { path: 'host-cua/displays', methods: { GET: 'P1' }, upstream: 'fish' },
+  { path: 'host-cua/policy', methods: { POST: 'P2' }, upstream: 'fish', maxBody: 64 * 1024, sideEffect: true },
   // 氛围策略：读默认/覆盖/合并结果，写用户的模式启停、频率与动作池。
   { path: 'pet/ambient', methods: { GET: 'P1', POST: 'P2' }, upstream: 'fish', maxBody: 64 * 1024 },
   { path: 'diary', methods: { GET: 'P1' }, upstream: 'fish' },
