@@ -32,6 +32,7 @@ import { createFrames } from './frames.js'
 import { createLeaseStore } from './lease.js'
 import { createMedia } from './media.js'
 import { targetKey } from './targets.js'
+import { createVisualStore } from './visual.js'
 import { takeWebTargetsForLease } from './web.js'
 import { releaseOwned, takeRecordingOwner } from './workspace.js'
 
@@ -93,6 +94,7 @@ function targetSummary(target) {
  *   verify(secret: string): object | null,
  *   mediaPath(id: string): string,
  *   status(): object,
+ *   visual(): { targets: object[], lastAction: object|null, candidates: object[], leases: object[] },
  *   dispose(): void,
  * }}
  */
@@ -130,6 +132,7 @@ export function createService({
   })
   const claims = createClaims({ now, audit })
   const media = createMedia({ root: paths.mediaDir, now })
+  const visualStore = createVisualStore({ now })
   const startTimer = typeof setIntervalFn === 'function' ? setIntervalFn : globalThis.setInterval
   const stopTimer = typeof clearIntervalFn === 'function' ? clearIntervalFn : globalThis.clearInterval
 
@@ -272,6 +275,12 @@ export function createService({
       forgetCapturesForLease(lease.id)
     } catch {
       // Capture cleanup is best effort.
+    }
+    // Input borders are claim/lease-governed; a dead lease must not leave one.
+    try {
+      visualStore.forgetLease(lease.id)
+    } catch {
+      // Visual cleanup is best effort.
     }
     stopFramesForLease(lease.id)
     maybeStopDriver()
@@ -440,7 +449,16 @@ export function createService({
         cause: error,
       })
     }
-    capabilities = createCapabilities({ driver, media, leases, claims, now, audit, frames })
+    capabilities = createCapabilities({
+      driver,
+      media,
+      leases,
+      claims,
+      now,
+      audit,
+      frames,
+      visual: visualStore,
+    })
     return driver
   }
 
@@ -701,6 +719,30 @@ export function createService({
     }
   }
 
+  /**
+   * Read-only visual state for the desk overlay and dsh-fish (overlay §5.1).
+   * Content-light: window identity, redacted titles, bounds, modes and the last
+   * action point. Never includes lease secrets, element values or input text.
+   */
+  function visual() {
+    const snapshot = visualStore.snapshot()
+    const active = leases
+      .list()
+      .filter((lease) => !lease.revokedReason)
+      .map((lease) => ({
+        id: lease.id,
+        mode: lease.mode,
+        remainingMs: Math.max(0, lease.expiresAt - safeNow()),
+      }))
+    return {
+      targets: snapshot.targets,
+      lastAction: snapshot.lastAction,
+      candidates: snapshot.candidates,
+      display: snapshot.display,
+      leases: active,
+    }
+  }
+
   /** Stop everything and make further calls fail closed. */
   function dispose() {
     if (disposed) return
@@ -752,6 +794,7 @@ export function createService({
     verify,
     mediaPath,
     status,
+    visual,
     dispose,
   }
 }

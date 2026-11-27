@@ -39,6 +39,9 @@ function createFakeService() {
         claims: 0,
       }
     },
+    visual() {
+      return { targets: [], lastAction: null, candidates: [], leases: [] }
+    },
     verify(secret) {
       return bySecret.get(secret) ?? null
     },
@@ -121,6 +124,26 @@ test('health is unauthenticated; state requires the control token', async (t) =>
   const state = await fetch(`${srv.url}/control/state`, { headers: { 'X-Control-Token': 'ctrl' } })
   assert.equal(state.status, 200)
   assert.equal((await state.json()).ok, true)
+})
+
+test('visual requires the control token and returns the store shape', async (t) => {
+  const { srv } = await startServer(t)
+
+  const denied = await fetch(`${srv.url}/control/visual`)
+  assert.equal(denied.status, 403)
+  assert.equal((await denied.json()).code, 'CONTROL_DENIED')
+
+  const response = await fetch(`${srv.url}/control/visual`, {
+    headers: { 'X-Control-Token': 'ctrl' },
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    ok: true,
+    targets: [],
+    lastAction: null,
+    candidates: [],
+    leases: [],
+  })
 })
 
 test('a lease secret does not authorize the control plane', async (t) => {

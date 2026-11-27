@@ -282,6 +282,12 @@ export function createServer({ service, token, port = 8791 } = {}) {
       return
     }
 
+    if (req.method === 'GET' && pathname === '/control/visual') {
+      requireControl(req)
+      sendJson(res, 200, { ok: true, ...service.visual() })
+      return
+    }
+
     const media = /^\/media\/(.+)$/.exec(pathname)
     if (req.method === 'GET' && media) {
       await handleMedia(req, res, decodeSegment(media[1]))

@@ -150,6 +150,75 @@ function auditWrite(sink, entry) {
   }
 }
 
+/**
+ * Failures that leave a target visibly blocked and needing a human. They are
+ * written to the visual store as a short-lived `blocked` border; ordinary
+ * argument errors are not.
+ */
+const VISUAL_BLOCKED_CODES = new Set([
+  'TARGET_GONE',
+  'WINDOW_MINIMIZED',
+  'BACKGROUND_UNAVAILABLE',
+  'PERMISSION_DENIED',
+  'INPUT_DENIED',
+  'DETAIL_NONE',
+  'TARGET_BUSY',
+])
+
+/** Best-effort visual write: a broken visual store never affects a call. */
+function recordVisualObserve(visual, result, lease, requestedDetail) {
+  if (!visual || typeof visual.observe !== 'function') return
+  if (!result || typeof result !== 'object' || !result.target) return
+  try {
+    visual.observe({
+      leaseId: lease?.id,
+      target: result.target,
+      app: result.app,
+      title: result.title,
+      bounds: result.bounds,
+      detail: result.detail ?? effectiveDetail(lease, result.app, requestedDetail),
+      mode: 'observe',
+    })
+  } catch {
+    // Visual state is advisory, never an authority.
+  }
+}
+
+function recordVisualAction(visual, actionName, args, lease) {
+  if (!visual || typeof visual.action !== 'function') return
+  if (!args || typeof args !== 'object' || !args.target) return
+  try {
+    visual.action({ leaseId: lease?.id, target: args.target, action: actionName })
+  } catch {
+    // Visual state is advisory, never an authority.
+  }
+}
+
+function recordVisualBlocked(visual, args, lease, error) {
+  if (!visual || typeof visual.observe !== 'function') return
+  if (!args || typeof args !== 'object' || !args.target) return
+  if (!error || !VISUAL_BLOCKED_CODES.has(error.code)) return
+  try {
+    visual.observe({ leaseId: lease?.id, target: args.target, mode: 'blocked' })
+  } catch {
+    // Visual state is advisory, never an authority.
+  }
+}
+
+/** Wrap an input capability so success/failure lands in the visual store. */
+function actWithVisual(visual, actionName, run) {
+  return async (args = {}, lease) => {
+    try {
+      const result = await run(args, lease)
+      recordVisualAction(visual, actionName, args, lease)
+      return result
+    } catch (error) {
+      recordVisualBlocked(visual, args, lease, error)
+      throw error
+    }
+  }
+}
+
 /** Fail if the lease was revoked/expired while this action was queued. */
 function assertLeaseLive(lease, leases, now) {
   if (!leases || typeof leases.get !== 'function') return
@@ -191,6 +260,7 @@ function aliasArg(args, camel, snake) {
  *   now?: () => number,
  *   audit?: { write(entry: object): Promise<void> | void },
  *   frames?: object,
+ *   visual?: { observe(entry: object): unknown, action(entry: object): unknown },
  * }} deps
  *   `frames` is owned by the service so it can stop streams on lease end and
  *   dispose them with the driver. Standalone callers get a module-local
@@ -205,6 +275,7 @@ export function createCapabilities({
   now = Date.now,
   audit,
   frames,
+  visual,
 } = {}) {
   const map = new Map()
   const frameStreams = frames ?? createFrames({ driver, media, now })
@@ -246,15 +317,19 @@ export function createCapabilities({
     screenshot: args.screenshot,
   }))
 
-  map.set('web.snapshot', async (args = {}, lease) => webSnapshot({
-    driver,
-    lease,
-    media,
-    target: args.target,
-    detail: args.detail,
-    screenshot: args.screenshot,
-    query: args.query,
-  }))
+  map.set('web.snapshot', async (args = {}, lease) => {
+    const result = await webSnapshot({
+      driver,
+      lease,
+      media,
+      target: args.target,
+      detail: args.detail,
+      screenshot: args.screenshot,
+      query: args.query,
+    })
+    recordVisualObserve(visual, result, lease, args.detail)
+    return result
+  })
 
   map.set('web.navigate', async (args = {}, lease) => webNavigate({
     driver,
@@ -401,17 +476,21 @@ export function createCapabilities({
     label: aliasArg(args, 'label', 'session'),
   }))
 
-  map.set('observe.snapshot', async (args = {}, lease) => snapshot({
-    driver,
-    lease,
-    media,
-    target: args.target,
-    detail: args.detail,
-    screenshot: args.screenshot,
-    maxElements: args.maxElements,
-    maxDimension: args.maxDimension,
-    query: args.query,
-  }))
+  map.set('observe.snapshot', async (args = {}, lease) => {
+    const result = await snapshot({
+      driver,
+      lease,
+      media,
+      target: args.target,
+      detail: args.detail,
+      screenshot: args.screenshot,
+      maxElements: args.maxElements,
+      maxDimension: args.maxDimension,
+      query: args.query,
+    })
+    recordVisualObserve(visual, result, lease, args.detail)
+    return result
+  })
 
   map.set('observe.find', async (args = {}, lease) => find({
     driver,
@@ -476,7 +555,7 @@ export function createCapabilities({
     return frameStreams.stop(framesId, lease?.id)
   })
 
-  map.set('act.click', async (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
+  map.set('act.click', actWithVisual(visual, 'click', (args = {}, lease) => locked(args.target, lease, leases, now, () => click({
     driver,
     lease,
     claims,
@@ -489,9 +568,9 @@ export function createCapabilities({
     button: args.button,
     count: args.count,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.type', async (args = {}, lease) => locked(args.target, lease, leases, now, () => typeText({
+  map.set('act.type', actWithVisual(visual, 'type', (args = {}, lease) => locked(args.target, lease, leases, now, () => typeText({
     driver,
     lease,
     claims,
@@ -501,9 +580,9 @@ export function createCapabilities({
     text: args.text,
     replace: args.replace,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.key', async (args = {}, lease) => locked(args.target, lease, leases, now, () => pressKey({
+  map.set('act.key', actWithVisual(visual, 'key', (args = {}, lease) => locked(args.target, lease, leases, now, () => pressKey({
     driver,
     lease,
     claims,
@@ -512,9 +591,9 @@ export function createCapabilities({
     key: args.key,
     modifiers: args.modifiers,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.scroll', async (args = {}, lease) => locked(args.target, lease, leases, now, () => scroll({
+  map.set('act.scroll', actWithVisual(visual, 'scroll', (args = {}, lease) => locked(args.target, lease, leases, now, () => scroll({
     driver,
     lease,
     claims,
@@ -524,9 +603,9 @@ export function createCapabilities({
     direction: args.direction,
     amount: args.amount,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.drag', async (args = {}, lease) => locked(args.target, lease, leases, now, () => drag({
+  map.set('act.drag', actWithVisual(visual, 'drag', (args = {}, lease) => locked(args.target, lease, leases, now, () => drag({
     driver,
     lease,
     claims,
@@ -536,9 +615,9 @@ export function createCapabilities({
     to: args.to,
     captureId: args.captureId,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.menu', async (args = {}, lease) => locked(args.target, lease, leases, now, () => invokeMenu({
+  map.set('act.menu', actWithVisual(visual, 'menu', (args = {}, lease) => locked(args.target, lease, leases, now, () => invokeMenu({
     driver,
     lease,
     claims,
@@ -546,9 +625,9 @@ export function createCapabilities({
     target: args.target,
     path: args.path,
     delivery: args.delivery,
-  })))
+  }))))
 
-  map.set('act.set_value', async (args = {}, lease) => locked(args.target, lease, leases, now, () => setValue({
+  map.set('act.set_value', actWithVisual(visual, 'set_value', (args = {}, lease) => locked(args.target, lease, leases, now, () => setValue({
     driver,
     lease,
     claims,
@@ -557,7 +636,7 @@ export function createCapabilities({
     ref: args.ref,
     value: args.value,
     delivery: args.delivery,
-  })))
+  }))))
 
   return map
 }
