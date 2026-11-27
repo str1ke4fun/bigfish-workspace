@@ -270,6 +270,137 @@ test('list reports key, owner, exclusivity and acquire time', () => {
   ])
 })
 
+/* --------------------------------------------------------- persistent claims */
+
+test('persistent input claim is idempotent and lists its mode', () => {
+  const audit = fakeAudit()
+  const c = createClaims({ now: () => 1, audit })
+
+  const first = c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+  const second = c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+
+  assert.equal(first.ok, true)
+  assert.equal(first.claim.key, KEY)
+  assert.equal(first.claim.mode, 'input')
+  assert.equal(first.claim.leaseId, 'a')
+  assert.equal(second.claim.key, KEY)
+  // Repeating the same claim is a no-op, not another reference.
+  assert.deepEqual(c.list(), [
+    { key: KEY, leaseId: 'a', exclusive: false, since: 1, mode: 'input' },
+  ])
+  assert.equal(c.owner(KEY), 'a')
+  assert.equal(audit.entries.length, 1)
+})
+
+test('a foreign input claim is TARGET_BUSY; release frees it idempotently', () => {
+  const c = createClaims({ now: () => 1 })
+  c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+
+  assert.throws(
+    () => c.claim({ leaseId: 'b', target: TARGET, mode: 'input' }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+  assert.equal(c.owner(KEY), 'a')
+
+  assert.deepEqual(c.release({ leaseId: 'a', target: TARGET }), { ok: true })
+  assert.equal(c.owner(KEY), null)
+  // Idempotent: releasing again is still ok.
+  assert.deepEqual(c.release({ leaseId: 'a', target: TARGET }), { ok: true })
+  assert.ok(c.claim({ leaseId: 'b', target: TARGET, mode: 'input' }))
+})
+
+test('observe claims coexist with each other and never block input', () => {
+  const c = createClaims({ now: () => 1 })
+
+  c.claim({ leaseId: 'a', target: TARGET, mode: 'observe' })
+  c.claim({ leaseId: 'b', target: TARGET, mode: 'observe' })
+  // Advisory claims do not own the target.
+  assert.equal(c.owner(KEY), null)
+
+  c.claim({ leaseId: 'c', target: TARGET, mode: 'input' })
+  assert.equal(c.owner(KEY), 'c')
+
+  // Input ownership does not prevent another lease from observing.
+  c.claim({ leaseId: 'd', target: TARGET, mode: 'observe' })
+
+  const modes = c.list()
+  assert.equal(modes.filter((entry) => entry.mode === 'input').length, 1)
+  assert.deepEqual(
+    modes
+      .filter((entry) => entry.mode === 'observe')
+      .map((entry) => entry.leaseId)
+      .sort(),
+    ['a', 'b', 'd'],
+  )
+})
+
+test('a persistent input claim blocks foreign actions but not the owner', () => {
+  const c = createClaims({ now: () => 1 })
+  c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+
+  assert.throws(() => c.acquire('b', KEY), (err) => err.code === 'TARGET_BUSY')
+  assert.throws(
+    () => c.acquire('b', KEY, { exclusive: true }),
+    (err) => err.code === 'TARGET_BUSY',
+  )
+
+  // The owning lease can still drive the target; ending that action does not
+  // drop the persistent claim.
+  const token = c.acquire('a', KEY)
+  assert.equal(c.release(token), 1)
+  assert.equal(c.owner(KEY), 'a')
+
+  // Only an explicit persistent release frees it.
+  c.release({ leaseId: 'a', target: TARGET })
+  assert.equal(c.owner(KEY), null)
+  assert.ok(c.acquire('b', KEY))
+})
+
+test('releaseAll releases persistent and observe claims for one lease only', () => {
+  const c = createClaims({ now: () => 1 })
+  const other = { kind: 'window', pid: 2, windowId: 6 }
+
+  c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+  c.claim({ leaseId: 'a', target: other, mode: 'observe' })
+  c.claim({ leaseId: 'b', target: TARGET, mode: 'observe' })
+
+  assert.equal(c.releaseAll('a'), 2)
+  assert.equal(c.owner(KEY), null)
+  assert.deepEqual(c.list(), [
+    { key: KEY, leaseId: 'b', mode: 'observe', since: 1 },
+  ])
+  assert.equal(c.releaseAll('a'), 0)
+})
+
+test('persistent claim and release validate their arguments', () => {
+  const c = createClaims({ now: () => 1 })
+  c.claim({ leaseId: 'a', target: TARGET, mode: 'input' })
+
+  // A foreign lease cannot release someone else's claim.
+  assert.deepEqual(c.release({ leaseId: 'b', target: TARGET }), { ok: true })
+  assert.equal(c.owner(KEY), 'a')
+
+  for (const args of [
+    undefined,
+    null,
+    {},
+    { leaseId: 'a' },
+    { leaseId: '', target: TARGET },
+    { leaseId: 'a', target: null },
+    { leaseId: 'a', target: { kind: 'nope' } },
+  ]) {
+    assert.throws(() => c.claim(args), (err) => err.code === 'BAD_ARGS')
+  }
+  assert.throws(
+    () => c.claim({ leaseId: 'a', target: TARGET, mode: 'weird' }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+  assert.throws(
+    () => c.release({ leaseId: 'a', target: { kind: 'nope' } }),
+    (err) => err.code === 'BAD_ARGS',
+  )
+})
+
 /* ---------------------------------------------------------------- releasing */
 
 test('release frees only that lease and is idempotent', () => {

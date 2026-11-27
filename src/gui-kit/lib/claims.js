@@ -26,11 +26,22 @@
  * 并为被抢占的 owner 记一条 release），不含输入内容；审计写失败不影响
  * claim 本身。租约撤销/过期时由上层（服务层）调用 releaseAll。
  *
+ * 持久 claim（desk 的 `desk_claim`）通过 `claim({leaseId,target,mode})`
+ * 建立，存活到显式 `release({leaseId,target})` 或 `releaseAll(leaseId)`：
+ *   - `input` 进入与动作 claim 同一张归属表，同一时刻只有一个 owner；
+ *     别的租约 claim 或 acquire → `TARGET_BUSY`。记录用 `count:0` 表示
+ *     没有在途动作，动作 acquire/release 只加减 count，不会删掉持久归属；
+ *     同一租约重复 claim 幂等，不增加引用。
+ *   - `observe` 是 advisory，存在单独的观察表里，多个租约可以同时观察，
+ *     也不会阻塞动作 claim 或 input claim。`list()` 用 `mode:'observe'`
+ *     暴露它们；动作 claim 的历史形状保持不变（没有 `mode` 字段，视为 input）。
+ *
  * `withTargetLock(key, fn)` 与 claim 正交：它按 key 串行化执行，同一 key 的
  * 两次调用绝不重叠，不同 key 可以并发；某个 fn 抛错不会毒化后续调用。
  */
 
 import { GuiError } from './errors.js'
+import { targetKey } from './targets.js'
 
 function bad(message) {
   throw new GuiError('BAD_ARGS', message)
@@ -52,15 +63,17 @@ function requireText(value, field) {
  *   audit?: { write(entry: object): unknown },
  * }} [options]
  * @returns {{
+ *   claim(options: { leaseId: string, target: object, mode?: 'observe'|'input' }):
+ *     { ok: true, claim: { leaseId: string, key: string, target?: object, mode: string, since?: number } },
  *   acquire(leaseId: string, key: string, options?: { exclusive?: boolean }):
  *     { leaseId: string, key: string, epoch: number },
  *   owner(key: string): string | null,
  *   release(
- *     leaseIdOrToken: string | { leaseId: string, key: string, epoch: number },
+ *     leaseIdOrToken: string | { leaseId: string, key: string, epoch: number } | { leaseId: string, target: object },
  *     keyOrToken?: string | { leaseId: string, key: string, epoch: number },
- *   ): number,
+ *   ): number | { ok: true },
  *   releaseAll(leaseId: string): number,
- *   list(): Array<{ key: string, leaseId: string, exclusive: boolean, since?: number }>,
+ *   list(): Array<{ key: string, leaseId: string, exclusive?: boolean, mode?: string, since?: number }>,
  * }}
  */
 export function createClaims({ now = Date.now, audit } = {}) {
@@ -69,8 +82,13 @@ export function createClaims({ now = Date.now, audit } = {}) {
     throw new TypeError('claims audit must expose write(entry)')
   }
 
-  /** key -> { leaseId, exclusive, count, epoch, since } */
+  /** key -> { leaseId, exclusive, count, epoch, since, persistent?, target? } */
   const claims = new Map()
+  /**
+   * Advisory observe claims. Multiple leases may observe one key, so this is
+   * key -> leaseId -> claim entry. They never participate in input ownership.
+   */
+  const observes = new Map()
   /**
    * 每个 claim 记录一个单调递增的 epoch，新建 key 和抢占时都会换新。
    * token 携带它，用来识别“这个 release 属于哪一次获得”。实例内的 token
@@ -109,6 +127,133 @@ export function createClaims({ now = Date.now, audit } = {}) {
   /** 每次 acquire 都发一个新 token；同一租约的重复 acquire 共享 epoch。 */
   function tokenOf(record, key) {
     return Object.freeze({ leaseId: record.leaseId, key, epoch: record.epoch })
+  }
+
+  /**
+   * Persistent claim 使用 targets.js 的 key；非法目标统一映射为 BAD_ARGS，
+   * 让 capability 层只暴露 BAD_ARGS / TARGET_BUSY / TARGET_GONE。
+   */
+  function keyOfTarget(target) {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) {
+      bad('target must be an object')
+    }
+    try {
+      return targetKey(target)
+    } catch {
+      bad('target must be a valid target')
+    }
+  }
+
+  function claimOf(record, key) {
+    const claim = {
+      leaseId: record.leaseId,
+      key,
+      mode: 'input',
+    }
+    if (record.target) claim.target = { ...record.target }
+    if (record.since !== undefined) claim.since = record.since
+    return Object.freeze(claim)
+  }
+
+  function removeObserve(key, leaseId) {
+    const owners = observes.get(key)
+    if (!owners || !owners.delete(leaseId)) return false
+    if (owners.size === 0) observes.delete(key)
+    return true
+  }
+
+  function claimInput(leaseId, key, target) {
+    const existing = claims.get(key)
+    if (existing) {
+      // A different lease can never share input ownership with a persistent
+      // claim; an exclusive acquire does not preempt it either.
+      if (existing.leaseId !== leaseId) {
+        throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
+      }
+      // Idempotent: mark the existing (possibly in-flight) record persistent.
+      existing.persistent = true
+      if (!existing.target) existing.target = { ...target }
+      return { ok: true, claim: claimOf(existing, key) }
+    }
+
+    const record = {
+      leaseId,
+      exclusive: false,
+      count: 0,
+      epoch: newEpoch(),
+      since: currentTime(),
+      persistent: true,
+      target: { ...target },
+    }
+    claims.set(key, record)
+    emit({ kind: 'claim', key, leaseId, action: 'claim', mode: 'input' })
+    return { ok: true, claim: claimOf(record, key) }
+  }
+
+  function claimObserve(leaseId, key, target) {
+    let owners = observes.get(key)
+    if (!owners) {
+      owners = new Map()
+      observes.set(key, owners)
+    }
+    const existing = owners.get(leaseId)
+    if (existing) return { ok: true, claim: existing }
+
+    const claim = Object.freeze({
+      leaseId,
+      key,
+      target: { ...target },
+      mode: 'observe',
+      since: currentTime(),
+    })
+    owners.set(leaseId, claim)
+    emit({ kind: 'claim', key, leaseId, action: 'claim', mode: 'observe' })
+    return { ok: true, claim }
+  }
+
+  /**
+   * Establish a persistent claim for desk use.
+   *
+   * Unlike `acquire`, this does not take a reference: calling it again for the
+   * same lease/target/mode is idempotent. `input` ownership lasts until
+   * `release({leaseId,target})` or `releaseAll(leaseId)`; an in-flight action
+   * may add count references in the meantime.
+   */
+  function claim(options) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      bad('claim requires an options object')
+    }
+    const id = requireText(options.leaseId, 'leaseId')
+    const mode = options.mode === undefined ? 'input' : options.mode
+    if (mode !== 'input' && mode !== 'observe') {
+      bad("claim mode must be 'observe' or 'input'")
+    }
+    const key = keyOfTarget(options.target)
+    const target = { ...options.target }
+    return mode === 'input'
+      ? claimInput(id, key, target)
+      : claimObserve(id, key, target)
+  }
+
+  /** Release a persistent claim. Foreign/unknown claims are a no-op. */
+  function releasePersistent(leaseId, target) {
+    const id = requireText(leaseId, 'leaseId')
+    const key = keyOfTarget(target)
+
+    const existing = claims.get(key)
+    if (existing && existing.leaseId === id && existing.persistent) {
+      existing.persistent = false
+      // An in-flight action keeps the record serialized until its token
+      // releases; otherwise the persistent claim is gone immediately.
+      if (existing.count <= 0) {
+        claims.delete(key)
+        emit({ kind: 'claim', key, leaseId: id, action: 'release', mode: 'input' })
+      }
+    }
+    if (removeObserve(key, id)) {
+      emit({ kind: 'claim', key, leaseId: id, action: 'release', mode: 'observe' })
+    }
+    return { ok: true }
   }
 
   /**
@@ -152,7 +297,11 @@ export function createClaims({ now = Date.now, audit } = {}) {
       return tokenOf(existing, targetKey)
     }
 
-    // Another lease owns it. Only a non-exclusive owner can be preempted.
+    // Another lease owns it. A persistent desk claim is never preempted; only
+    // a transient non-exclusive claim can be evicted by an exclusive lease.
+    if (existing.persistent) {
+      throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
+    }
     if (!exclusive || existing.exclusive) {
       throw new GuiError('TARGET_BUSY', 'target is claimed by another lease')
     }
@@ -203,6 +352,12 @@ export function createClaims({ now = Date.now, audit } = {}) {
       record.count -= 1
       return 1
     }
+    // A persistent desk claim survives the last in-flight action; only an
+    // explicit release/releaseAll removes it.
+    if (record.persistent) {
+      record.count = 0
+      return 1
+    }
     claims.delete(targetKey)
     emit({ kind: 'claim', key: targetKey, leaseId, action: 'release' })
     return 1
@@ -230,12 +385,23 @@ export function createClaims({ now = Date.now, audit } = {}) {
    *     不是 stale-safe**，只留给管理/测试使用；
    *   - `release(leaseId, token)` 在 leaseId 与 token 一致时按 token 处理。
    *
-   * 返回值约定：`release` 返回本次减少/释放的**引用数**；`releaseAll`
-   * 返回释放的**claim（去重 key）数**。两者对不存在的 claim 都是 0。
+   * 返回值约定：`release` 的 token/lease 形式返回本次减少/释放的**引用数**；
+   * desk 的 `release({leaseId,target})` 形式返回 `{ ok:true }`；`releaseAll`
+   * 返回释放的**claim（含观察）数**。都对不存在的 claim 幂等。
    *
-   * @returns {number}
+   * @returns {number | { ok: true }}
    */
   function release(leaseIdOrToken, keyOrToken) {
+    // Desk persistent form: release({ leaseId, target }).
+    if (
+      leaseIdOrToken !== null
+      && typeof leaseIdOrToken === 'object'
+      && !Array.isArray(leaseIdOrToken)
+      && Object.prototype.hasOwnProperty.call(leaseIdOrToken, 'target')
+    ) {
+      return releasePersistent(leaseIdOrToken.leaseId, leaseIdOrToken.target)
+    }
+
     if (leaseIdOrToken !== null && typeof leaseIdOrToken === 'object') {
       return releaseToken(readToken(leaseIdOrToken))
     }
@@ -269,18 +435,36 @@ export function createClaims({ now = Date.now, audit } = {}) {
       emit({ kind: 'claim', key, leaseId: id, action: 'release' })
       released += 1
     }
+    for (const [key, owners] of observes) {
+      if (!owners.delete(id)) continue
+      if (owners.size === 0) observes.delete(key)
+      emit({ kind: 'claim', key, leaseId: id, action: 'release', mode: 'observe' })
+      released += 1
+    }
     return released
   }
 
   function list() {
-    return [...claims.entries()].map(([key, claim]) => {
+    const entries = []
+    for (const [key, claim] of claims) {
       const out = { key, leaseId: claim.leaseId, exclusive: claim.exclusive }
       if (claim.since !== undefined) out.since = claim.since
-      return out
-    })
+      // Transient action claims keep their historical shape (no mode); the
+      // visual layer treats them as input by default.
+      if (claim.persistent) out.mode = 'input'
+      entries.push(out)
+    }
+    for (const [key, owners] of observes) {
+      for (const claim of owners.values()) {
+        const out = { key, leaseId: claim.leaseId, mode: 'observe' }
+        if (claim.since !== undefined) out.since = claim.since
+        entries.push(out)
+      }
+    }
+    return entries
   }
 
-  return { acquire, owner, release, releaseAll, list }
+  return { claim, acquire, owner, release, releaseAll, list }
 }
 
 /** key -> 当前队尾 promise。队尾只用来排队，不承载结果。 */

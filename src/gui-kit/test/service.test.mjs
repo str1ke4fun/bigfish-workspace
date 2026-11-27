@@ -15,7 +15,9 @@ import { join } from 'node:path'
 
 import { createService } from '../lib/service.js'
 import { createCapabilities, isObserveForbiddenCapability } from '../lib/capabilities.js'
+import { createClaims } from '../lib/claims.js'
 import { createPaths } from '../lib/config.js'
+import { createVisualStore } from '../lib/visual.js'
 import { GuiError } from '../lib/errors.js'
 import { createFrames } from '../lib/frames.js'
 import { rememberWebTarget } from '../lib/web.js'
@@ -404,6 +406,161 @@ test('lease expiry releases claims and stops the driver', async (t) => {
   await pending
 })
 
+test('targets.claim serializes input across leases and lease end frees it', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const first = await svc.mintLease(MANAGED)
+  const second = await svc.mintLease(MANAGED)
+
+  const claimed = await svc.call('targets.claim', { target: TARGET, mode: 'input' }, first.secret)
+  assert.equal(claimed.ok, true)
+  assert.equal(claimed.claim.key, 'w:42:w1')
+  assert.equal(claimed.claim.mode, 'input')
+  assert.equal(claimed.claim.leaseId, first.lease.id)
+
+  // A persistent claim is visible before any action: an input border.
+  const visual = svc.visual()
+  assert.equal(visual.targets.length, 1)
+  assert.equal(visual.targets[0].mode, 'input')
+  assert.equal(visual.targets[0].claimedBy, first.lease.id)
+
+  await assert.rejects(
+    () => svc.call('targets.claim', { target: TARGET, mode: 'input' }, second.secret),
+    (err) => err instanceof GuiError && err.code === 'TARGET_BUSY',
+  )
+
+  // Revoking the owner releases the persistent claim on lease end.
+  svc.revokeLease(first.lease.id)
+  assert.equal(svc.status().claims, 0)
+  const retaken = await svc.call(
+    'targets.claim',
+    { target: TARGET, mode: 'input' },
+    second.secret,
+  )
+  assert.equal(retaken.claim.leaseId, second.lease.id)
+})
+
+test('targets.release frees a persistent claim and its input border', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  await svc.call('targets.claim', { target: TARGET, mode: 'input' }, secret)
+  assert.equal(svc.status().claims, 1)
+
+  assert.deepEqual(await svc.call('targets.release', { target: TARGET }, secret), { ok: true })
+  assert.equal(svc.status().claims, 0)
+  assert.equal(svc.visual().targets.length, 0)
+
+  // Releasing again is idempotent.
+  assert.deepEqual(await svc.call('targets.release', { target: TARGET }, secret), { ok: true })
+})
+
+test('observe claims coexist; input claims require input:allow', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const observer = await svc.mintLease({
+    mode: 'managed',
+    apps: { allow: ['Code'] },
+    input: { Code: 'deny' },
+  })
+  const observed = await svc.call(
+    'targets.claim',
+    { target: TARGET, mode: 'observe' },
+    observer.secret,
+  )
+  assert.equal(observed.claim.mode, 'observe')
+
+  // The same lease cannot take input, but an observe claim does not stop a
+  // lease that is allowed to input.
+  await assert.rejects(
+    () => svc.call('targets.claim', { target: TARGET, mode: 'input' }, observer.secret),
+    (err) => err instanceof GuiError && err.code === 'INPUT_DENIED',
+  )
+  const owner = await svc.mintLease(MANAGED)
+  await svc.call('targets.claim', { target: TARGET, mode: 'input' }, owner.secret)
+  assert.equal(svc.status().claims, 2)
+
+  // Releasing the observer's claim leaves the input claim alone.
+  await svc.call('targets.release', { target: TARGET }, observer.secret)
+  assert.equal(svc.status().claims, 1)
+
+  await assert.rejects(
+    () => svc.call('targets.claim', { target: TARGET, mode: 'weird' }, owner.secret),
+    (err) => err instanceof GuiError && err.code === 'BAD_ARGS',
+  )
+})
+
+test('targets.claim reports TARGET_GONE for a vanished window', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  await assert.rejects(
+    () => svc.call(
+      'targets.claim',
+      { target: { kind: 'window', pid: 42, windowId: 'gone' }, mode: 'input' },
+      secret,
+    ),
+    (err) => err instanceof GuiError && err.code === 'TARGET_GONE',
+  )
+})
+
+test('targets.dismiss removes a candidate without creating a claim', async () => {
+  const visual = createVisualStore({ now: () => 1_000 })
+  visual.candidate({
+    target: { kind: 'window', pid: 7, windowId: 99 },
+    app: 'notepad.exe',
+    title: 'notes.txt',
+    status: 'allowed',
+  })
+  const claims = createClaims({ now: () => 1_000 })
+  const caps = createCapabilities({
+    driver: fakeDriver(),
+    claims,
+    visual,
+    now: () => 1_000,
+  })
+  const lease = { id: 'lse_desk', mode: 'managed', apps: { allow: ['Code'] } }
+
+  const out = await caps.get('targets.dismiss')({ windowId: 99 }, lease)
+  assert.deepEqual(out, { ok: true, dismissed: 1 })
+  assert.equal(visual.snapshot().candidates.length, 0)
+  assert.deepEqual(claims.list(), [])
+
+  // Idempotent: dismissing again reports zero removed.
+  assert.deepEqual(
+    await caps.get('targets.dismiss')({ window_id: 99 }, lease),
+    { ok: true, dismissed: 0 },
+  )
+  await assert.rejects(
+    () => caps.get('targets.dismiss')({}, lease),
+    (err) => err instanceof GuiError && err.code === 'BAD_ARGS',
+  )
+})
+
 test('setDriver validates the executable path and stores it', async (t) => {
   const root = tempRoot(t)
   const svc = createService({
@@ -462,7 +619,10 @@ test('createCapabilities registers exactly the registered names', () => {
     'record.stop',
     'session.end',
     'session.start',
+    'targets.claim',
+    'targets.dismiss',
     'targets.list',
+    'targets.release',
     'web.bind',
     'web.click',
     'web.dialog',

@@ -20,7 +20,7 @@ import { createFrames } from './frames.js'
 import { click, drag, invokeMenu, pressKey, scroll, setValue, typeText } from './act.js'
 import { withTargetLock } from './claims.js'
 import { GuiError } from './errors.js'
-import { detailAllowsImage, effectiveDetail } from './policy.js'
+import { detailAllowsImage, effectiveDetail, resolveInput } from './policy.js'
 import {
   bindBrowser,
   browserState,
@@ -305,6 +305,86 @@ export function createCapabilities({
       ...window,
       title: titleForDetail(window.title, effectiveDetail(lease, window.app)),
     }))
+  })
+
+  /**
+   * Persistent desk claim. `input` serializes across leases and needs the same
+   * `input:allow` gate as act; `observe` is advisory and may coexist.
+   * The target is resolved through the window list so a disappeared window
+   * fails with TARGET_GONE and a title/detail can feed the visual overlay.
+   */
+  map.set('targets.claim', async (args = {}, lease) => {
+    const mode = args.mode === undefined ? 'input' : args.mode
+    if (mode !== 'input' && mode !== 'observe') {
+      throw new GuiError('BAD_ARGS', "targets.claim mode must be 'observe' or 'input'")
+    }
+    if (!args.target || typeof args.target !== 'object' || args.target.kind !== 'window') {
+      throw new GuiError('BAD_ARGS', 'targets.claim requires a window target')
+    }
+    if (!claims || typeof claims.claim !== 'function') {
+      throw new GuiError('INTERNAL', 'claims store is not available')
+    }
+
+    let window
+    try {
+      window = await findWindowTarget(driver, args.target, lease?.apps)
+    } catch (error) {
+      if (error instanceof GuiError && error.code === 'CAPTURE_INVALID') {
+        throw new GuiError('BAD_ARGS', error.message)
+      }
+      throw error
+    }
+
+    if (mode === 'input' && resolveInput(lease, window.app) !== 'allow') {
+      throw new GuiError('INPUT_DENIED', 'lease does not allow input for this app')
+    }
+
+    const target = { kind: 'window', pid: window.pid, windowId: window.windowId }
+    const result = claims.claim({ leaseId: lease?.id, target, mode })
+
+    // A claim is ownership even before the first action: show the border.
+    try {
+      visual?.observe?.({
+        leaseId: lease?.id,
+        target,
+        app: window.app,
+        title: window.title,
+        bounds: window.bounds,
+        detail: effectiveDetail(lease, window.app),
+        mode,
+        minimized: window.minimized,
+        onScreen: window.onScreen,
+      })
+    } catch {
+      // Visual state is advisory, never an authority.
+    }
+    return result
+  })
+
+  /** Release a persistent claim; unknown/foreign claims are idempotent no-ops. */
+  map.set('targets.release', async (args = {}, lease) => {
+    if (!args.target || typeof args.target !== 'object') {
+      throw new GuiError('BAD_ARGS', 'targets.release requires a target')
+    }
+    if (!claims || typeof claims.release !== 'function') {
+      throw new GuiError('INTERNAL', 'claims store is not available')
+    }
+    return claims.release({ leaseId: lease?.id, target: args.target })
+  })
+
+  /** Dismiss a candidate window; this is a visual decision, not a claim. */
+  map.set('targets.dismiss', async (args = {}) => {
+    let windowId = aliasArg(args, 'windowId', 'window_id')
+    if (windowId === undefined && args.target?.kind === 'window') {
+      windowId = args.target.windowId
+    }
+    if (windowId === undefined || windowId === null || String(windowId) === '') {
+      throw new GuiError('BAD_ARGS', 'targets.dismiss requires a windowId or window target')
+    }
+    const dismissed = visual && typeof visual.dismiss === 'function'
+      ? visual.dismiss(windowId)
+      : 0
+    return { ok: true, dismissed }
   })
 
   map.set('web.prepare', async (args = {}, lease) => prepareBrowser({

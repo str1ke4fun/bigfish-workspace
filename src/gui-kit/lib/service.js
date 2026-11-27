@@ -736,7 +736,13 @@ export function createService({
         mode: lease.mode,
         remainingMs: Math.max(0, lease.expiresAt - safeNow()),
       }))
-    const claimedKeys = new Set(claims.list().map((claim) => claim.key))
+    const claimedKeys = new Set(
+      claims
+        .list()
+        // Advisory observe claims must not keep a solid input border alive.
+        .filter((claim) => claim.mode !== 'observe')
+        .map((claim) => claim.key),
+    )
     const snapshot = visualStore.snapshot({ claimedKeys })
     return {
       targets: snapshot.targets,
