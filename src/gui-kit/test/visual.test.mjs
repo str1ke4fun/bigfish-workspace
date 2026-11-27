@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createService } from '../lib/service.js'
+import { clearCaptures, rememberCapture } from '../lib/captures.js'
 import { createVisualStore } from '../lib/visual.js'
 
 const HIDDEN = '[标题已隐藏]'
@@ -47,6 +48,8 @@ test('observe records recent targets and hides titles below full detail', () => 
     title: 'notes.txt',
     bounds: bounds(10, 20, 300, 200),
     detail: 'structure',
+    minimized: true,
+    onScreen: false,
   })
 
   const snap = store.snapshot()
@@ -65,6 +68,8 @@ test('observe records recent targets and hides titles below full detail', () => 
 
   const redacted = snap.targets.find((target) => target.windowId === 124)
   assert.equal(redacted.title, HIDDEN)
+  assert.equal(redacted.minimized, true)
+  assert.equal(redacted.onScreen, false)
 })
 
 test('action records the last action and promotes the target to input', () => {
@@ -102,6 +107,32 @@ test('action records the last action and promotes the target to input', () => {
     screenY: 480,
     at: c.now(),
   })
+})
+
+test('action on an unobserved target still carries window metadata and a point', () => {
+  const store = createVisualStore({ now: () => 1_000 })
+  store.action({
+    leaseId: 'lse_1',
+    target: windowTarget(200, 50),
+    action: 'click',
+    point: { x: 10, y: 20, screenX: 110, screenY: 220 },
+    app: 'Code.exe',
+    title: 'server.mjs',
+    bounds: bounds(100, 200, 800, 600),
+    detail: 'full',
+    minimized: true,
+    onScreen: false,
+  })
+
+  const snap = store.snapshot()
+  assert.equal(snap.targets.length, 1)
+  assert.equal(snap.targets[0].app, 'Code.exe')
+  assert.equal(snap.targets[0].title, 'server.mjs')
+  assert.deepEqual(snap.targets[0].bounds, bounds(100, 200, 800, 600))
+  assert.equal(snap.targets[0].minimized, true)
+  assert.equal(snap.targets[0].onScreen, false)
+  assert.equal(snap.lastAction.screenX, 110)
+  assert.equal(snap.lastAction.screenY, 220)
 })
 
 test('sweep prunes expired observe, blocked and lastAction entries', () => {
@@ -237,6 +268,8 @@ test('candidates keep status, hide denied titles and dismiss by window id', () =
     [789],
   )
 
+  assert.equal(store.dismiss(undefined), 0)
+  assert.equal(store.snapshot().candidates.length, 2)
   assert.equal(store.dismiss(789), 1)
   assert.equal(store.snapshot().candidates.length, 1)
 
@@ -256,12 +289,35 @@ test('sweep with a claimed key set drops unclaimed input targets', () => {
   assert.equal(store.snapshot().targets.length, 1)
 })
 
+test('input follows the live claim even after the observe TTL', () => {
+  const c = clock()
+  const store = createVisualStore({ now: c.now })
+  const target = windowTarget(123)
+
+  store.observe({
+    leaseId: 'lse_1',
+    target,
+    app: 'Code.exe',
+    title: 'server.mjs',
+    detail: 'full',
+  })
+  store.action({ leaseId: 'lse_1', target, action: 'click' })
+  c.advance(30_001)
+
+  // The observe TTL has passed, but the live claim keeps the input border.
+  assert.equal(store.snapshot({ claimedKeys: new Set(['w:42:123']) }).targets.length, 1)
+
+  // Releasing the claim drops it on the next sweep.
+  assert.equal(store.snapshot({ claimedKeys: new Set() }).targets.length, 0)
+})
+
 test('service wires observe/act into visual and drops entries on lease end', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'gui-kit-visual-service-'))
   const driver = fakeDriver()
   const service = createService({ root, config: { port: 0 }, driverFactory: () => driver })
   t.after(() => {
     service.dispose()
+    clearCaptures()
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -271,30 +327,49 @@ test('service wires observe/act into visual and drops entries on lease end', asy
     input: { Code: 'allow' },
     defaultDetail: 'full',
   })
+  const target = { kind: 'window', pid: 42, windowId: 'w1' }
 
-  await service.call(
-    'observe.snapshot',
-    { target: { kind: 'window', pid: 42, windowId: 'w1' }, screenshot: false },
-    secret,
-  )
+  await service.call('observe.snapshot', { target, screenshot: false }, secret)
   let snapshot = service.visual()
   assert.equal(snapshot.targets.length, 1)
   assert.equal(snapshot.targets[0].app, 'Code')
   assert.equal(snapshot.targets[0].title, 'editor')
   assert.equal(snapshot.targets[0].mode, 'observe')
+  // The snapshot's minimized/on-screen state reaches the visual store.
+  assert.equal(snapshot.targets[0].minimized, true)
+  assert.equal(snapshot.targets[0].onScreen, false)
   assert.equal(snapshot.leases.length, 1)
   assert.equal(snapshot.leases[0].id, lease.id)
 
+  // Element refs draw at the cached element frame's center (10+100/2, 20+50/2).
+  await service.call('act.click', { target, ref: 'node-1' }, secret)
+  snapshot = service.visual()
+  // act.* claims are transient in Task 1: once released, the input target is
+  // swept; the 5s lastAction (with its point) remains for the overlay.
+  assert.deepEqual(snapshot.targets, [])
+  assert.equal(snapshot.lastAction.action, 'click')
+  assert.equal(snapshot.lastAction.windowId, 'w1')
+  assert.equal(snapshot.lastAction.screenX, 60)
+  assert.equal(snapshot.lastAction.screenY, 45)
+  assert.equal(snapshot.lastAction.at > 0, true)
+
+  // Coordinate clicks convert capture-image pixels to physical screen pixels:
+  // 400x300 capture over an 800x600 window scales by 2.
+  rememberCapture({
+    captureId: 'cap-1',
+    leaseId: lease.id,
+    target,
+    width: 400,
+    height: 300,
+  })
   await service.call(
     'act.click',
-    { target: { kind: 'window', pid: 42, windowId: 'w1' }, ref: 'node-1' },
+    { target, x: 100, y: 50, captureId: 'cap-1' },
     secret,
   )
   snapshot = service.visual()
-  assert.equal(snapshot.targets[0].mode, 'input')
-  assert.equal(snapshot.lastAction.action, 'click')
-  assert.equal(snapshot.lastAction.windowId, 'w1')
-  assert.equal(snapshot.lastAction.at > 0, true)
+  assert.equal(snapshot.lastAction.screenX, 200)
+  assert.equal(snapshot.lastAction.screenY, 100)
 
   service.revokeLease(lease.id)
   snapshot = service.visual()
@@ -311,8 +386,8 @@ function fakeDriver() {
     app_name: 'Code',
     title: 'editor',
     bounds: { x: 0, y: 0, width: 800, height: 600 },
-    is_on_screen: true,
-    minimized: false,
+    is_on_screen: false,
+    minimized: true,
   }
   return {
     async start() {
@@ -325,7 +400,16 @@ function fakeDriver() {
           return { structuredContent: { windows: [window] } }
         case 'get_window_state':
           return {
-            structuredContent: { elements: [], snapshot_id: 'snap-1', display: 'primary' },
+            structuredContent: {
+              elements: [{
+                ref: 'node-1',
+                role: 'button',
+                name: 'OK',
+                frame: { x: 10, y: 20, width: 100, height: 50 },
+              }],
+              snapshot_id: 'snap-1',
+              display: 'primary',
+            },
           }
         case 'click':
           return { structuredContent: { ok: true } }

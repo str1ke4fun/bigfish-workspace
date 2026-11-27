@@ -92,6 +92,19 @@ export function clearCaptures() {
 }
 
 /**
+ * Read-only capture metadata for visual action-point math. Returns image
+ * dimensions and ownership; never pixels or content. Unknown ids are null.
+ * @param {string} captureId
+ * @returns {{ leaseId: string, targetKey: string, width: number, height: number } | null}
+ */
+export function captureInfo(captureId) {
+  const id = typeof captureId === 'string' ? captureId.trim() : ''
+  if (!id) return null
+  const entry = captures.get(id)
+  return entry ? { ...entry } : null
+}
+
+/**
  * 校验坐标动作的 capture：必须已知、属于本租约、属于本目标，且每个点都
  * 落在图像范围内。任何一项不满足都抛 `CAPTURE_INVALID`。
  *

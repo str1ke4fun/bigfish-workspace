@@ -361,12 +361,12 @@ function stubDriver() {
   }
 }
 
-async function startRealServer(t) {
+async function startRealServer(t, { driverFactory } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gui-kit-server-real-'))
   const service = createService({
     root,
     config: { port: 0 },
-    driverFactory: () => stubDriver(),
+    driverFactory: driverFactory ?? (() => stubDriver()),
   })
   const srv = createServer({ service, token: 'ctrl', port: 0 })
   await srv.listen()
@@ -386,6 +386,102 @@ async function mintVia(srv, spec = { mode: 'observe' }) {
   assert.equal(response.status, 200)
   return response.json()
 }
+
+function blockedActionDriver() {
+  let connected = false
+  const window = {
+    window_id: 'w1',
+    pid: 42,
+    app_name: 'Code',
+    title: 'editor',
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+    is_on_screen: true,
+    minimized: false,
+  }
+  return {
+    async start() {
+      connected = true
+      return this.status()
+    },
+    async call(tool) {
+      if (tool === 'list_windows') {
+        return { structuredContent: { windows: [window] } }
+      }
+      if (tool === 'click') {
+        throw new GuiError('WINDOW_MINIMIZED', 'window is minimized')
+      }
+      return { structuredContent: { ok: true } }
+    },
+    status() {
+      return { connected, exe: 'fake.exe', version: '1', pid: connected ? 1 : 0 }
+    },
+    dispose() {
+      connected = false
+    },
+  }
+}
+
+test('real /control/visual returns the content-light store shape', async (t) => {
+  const { srv } = await startRealServer(t)
+
+  const denied = await fetch(`${srv.url}/control/visual`)
+  assert.equal(denied.status, 403)
+
+  const response = await fetch(`${srv.url}/control/visual`, {
+    headers: { 'X-Control-Token': 'ctrl' },
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    ok: true,
+    targets: [],
+    lastAction: null,
+    candidates: [],
+    display: null,
+    leases: [],
+  })
+
+  await mintVia(srv)
+  const withLease = await fetch(`${srv.url}/control/visual`, {
+    headers: { 'X-Control-Token': 'ctrl' },
+  })
+  const body = await withLease.json()
+  assert.equal(body.leases.length, 1)
+  assert.equal(body.leases[0].mode, 'observe')
+  assert.equal(typeof body.leases[0].remainingMs, 'number')
+  assert.equal('secret' in body.leases[0], false)
+})
+
+test('a blocked action writes a short-lived blocked target into /control/visual', async (t) => {
+  const { srv } = await startRealServer(t, { driverFactory: () => blockedActionDriver() })
+  const { secret } = await mintVia(srv, {
+    mode: 'managed',
+    apps: { allow: ['Code'] },
+    input: { Code: 'allow' },
+    defaultDetail: 'full',
+  })
+
+  const failed = await fetch(
+    `${srv.url}/call`,
+    post({
+      headers: { Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({
+        name: 'act.click',
+        args: { target: { kind: 'window', pid: 42, windowId: 'w1' }, ref: 'node-1' },
+      }),
+    }),
+  )
+  assert.equal(failed.status, 409)
+  assert.equal((await failed.json()).code, 'WINDOW_MINIMIZED')
+
+  const response = await fetch(`${srv.url}/control/visual`, {
+    headers: { 'X-Control-Token': 'ctrl' },
+  })
+  const body = await response.json()
+  const blocked = body.targets.find((target) => target.windowId === 'w1')
+  assert.ok(blocked)
+  assert.equal(blocked.mode, 'blocked')
+  assert.equal(blocked.title, '[标题已隐藏]')
+})
 
 test('status reports the bound port, not the configured one', async (t) => {
   const { srv } = await startRealServer(t)

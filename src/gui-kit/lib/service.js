@@ -725,7 +725,9 @@ export function createService({
    * action point. Never includes lease secrets, element values or input text.
    */
   function visual() {
-    const snapshot = visualStore.snapshot()
+    // List leases first: this sweeps expired leases and runs their end hooks
+    // before we read claims or visual state. Claims are then the authority for
+    // input borders, so a released/expired claim drops the input target.
     const active = leases
       .list()
       .filter((lease) => !lease.revokedReason)
@@ -734,6 +736,8 @@ export function createService({
         mode: lease.mode,
         remainingMs: Math.max(0, lease.expiresAt - safeNow()),
       }))
+    const claimedKeys = new Set(claims.list().map((claim) => claim.key))
+    const snapshot = visualStore.snapshot({ claimedKeys })
     return {
       targets: snapshot.targets,
       lastAction: snapshot.lastAction,

@@ -106,7 +106,7 @@ function normalizeTtl(ttl) {
  *   candidate(entry: object): object | null,
  *   dismiss(windowId: number|string): number,
  *   forgetLease(leaseId: string): number,
- *   snapshot(options?: { display?: string }): object,
+ *   snapshot(options?: { display?: string, claimedKeys?: Set<string> }): object,
  *   sweep(options?: { claimedKeys?: Set<string> }): void,
  * }}
  */
@@ -159,6 +159,8 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     bounds,
     detail,
     mode = 'observe',
+    minimized,
+    onScreen,
     at,
   } = {}) {
     if (!TARGET_MODES.has(mode)) throw new TypeError(`unknown visual mode: ${String(mode)}`)
@@ -182,8 +184,8 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
       at: observedAt,
       lastActionAt: prior?.lastActionAt ?? 0,
       taskId: prior?.taskId ?? null,
-      minimized: prior?.minimized ?? false,
-      onScreen: prior?.onScreen ?? true,
+      minimized: minimized === undefined ? (prior?.minimized ?? false) : Boolean(minimized),
+      onScreen: onScreen === undefined ? (prior?.onScreen ?? true) : Boolean(onScreen),
       expiresAt: expiryFor(nextMode, observedAt),
     }
     touch(targets, key, entry)
@@ -195,6 +197,12 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     target,
     action: actionName,
     point,
+    app,
+    title,
+    bounds,
+    detail,
+    minimized,
+    onScreen,
     at,
   } = {}) {
     const key = keyOf(target)
@@ -204,16 +212,16 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
       key,
       target: { ...(prior?.target ?? {}), ...target },
       leaseId,
-      app: String(prior?.app ?? ''),
-      title: String(prior?.title ?? ''),
-      bounds: prior?.bounds ?? null,
-      detail: String(prior?.detail ?? 'structure'),
+      app: String(app ?? prior?.app ?? ''),
+      title: String(title ?? prior?.title ?? ''),
+      bounds: bounds === undefined ? (prior?.bounds ?? null) : cloneBounds(bounds),
+      detail: String(detail ?? prior?.detail ?? 'structure'),
       mode: 'input',
       at: prior?.at ?? actionAt,
       lastActionAt: actionAt,
       taskId: prior?.taskId ?? null,
-      minimized: prior?.minimized ?? false,
-      onScreen: prior?.onScreen ?? true,
+      minimized: minimized === undefined ? (prior?.minimized ?? false) : Boolean(minimized),
+      onScreen: onScreen === undefined ? (prior?.onScreen ?? true) : Boolean(onScreen),
       expiresAt: expiryFor('input', actionAt),
     }
     touch(targets, key, entry)
@@ -279,6 +287,7 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
   }
 
   function dismiss(windowId) {
+    if (windowId === undefined || windowId === null || String(windowId) === '') return 0
     let removed = 0
     for (const [key, entry] of candidates) {
       if (String(entry.windowId) !== String(windowId)) continue
@@ -388,8 +397,8 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     return out
   }
 
-  function snapshot({ display } = {}) {
-    sweep()
+  function snapshot({ display, claimedKeys } = {}) {
+    sweep({ claimedKeys })
     const targetList = [...targets.values()]
       .filter((entry) => displayMatches(entry, display))
       .sort((left, right) => {

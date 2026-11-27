@@ -487,6 +487,33 @@ function cachedSnapshot(window) {
 }
 
 /**
+ * Copy of one element frame from the latest canonical tree for this window.
+ *
+ * The visual layer needs only geometry to draw an action point; raw element
+ * names/values never leave the module through this helper. Missing cache,
+ * unknown ref or a frameless element returns null.
+ *
+ * @param {object} window Normalized window target from `findWindowTarget`.
+ * @param {string} ref Element ref/token from the most recent snapshot.
+ * @returns {{ x: number, y: number, width: number, height: number } | null}
+ */
+export function cachedElementFrame(window, ref) {
+  const entry = cachedSnapshot(window)
+  if (!entry) return null
+  const wanted = asString(ref).trim()
+  if (!wanted) return null
+  const element = entry.elements.find((row) => asString(row?.ref).trim() === wanted)
+  const frame = element?.frame
+  if (!frame || typeof frame !== 'object') return null
+  return {
+    x: Number(frame.x),
+    y: Number(frame.y),
+    width: Number(frame.width),
+    height: Number(frame.height),
+  }
+}
+
+/**
  * Capture one already-resolved window at a validated detail level.
  *
  * Internal: `snapshot` resolves the target and detail first. Besides the wire
@@ -511,6 +538,7 @@ async function captureWindow({
     bounds: window.bounds,
     display: null,
     minimized: window.minimized,
+    onScreen: window.onScreen,
     snapshotId: '',
     captureId: '',
     image: null,

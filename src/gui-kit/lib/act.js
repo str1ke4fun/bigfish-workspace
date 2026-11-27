@@ -24,13 +24,15 @@
  * 注意 claim 只是归属/记账，不替代本层的租约、delivery、input、预算闸门。
  */
 
-import { assertCapture } from './captures.js'
+import { assertCapture, captureInfo } from './captures.js'
 import { CODES, GuiError } from './errors.js'
+import { cachedElementFrame } from './observe.js'
 import { checkBudget, resolveDetail, resolveInput } from './policy.js'
 import { findWindowTarget, targetKey } from './targets.js'
 
 /** 允许的 delivery；`foreground` 还要求 `lease.mode === 'exclusive'`。 */
 const DELIVERIES = Object.freeze(['background', 'foreground'])
+const HIDDEN_TITLE = '[标题已隐藏]'
 /** 驱动只接受这三个修饰键（与 host-cua v1 一致）。 */
 const MODIFIERS = Object.freeze(['ctrl', 'shift', 'alt'])
 /**
@@ -397,6 +399,92 @@ function actionResponse(delivery, result) {
   return out
 }
 
+/** Center of an element frame in window-local pixels, or null. */
+function frameCenter(frame) {
+  if (!frame || typeof frame !== 'object') return null
+  const x = Number(frame.x)
+  const y = Number(frame.y)
+  const width = Number(frame.width)
+  const height = Number(frame.height)
+  if (![x, y, width, height].every(Number.isFinite)) return null
+  return { x: x + width / 2, y: y + height / 2 }
+}
+
+/** Convert capture-image pixels to window-local pixels (scale by bounds). */
+function imagePointToWindow(point, capture, bounds) {
+  if (!point || !capture) return null
+  const width = Number(bounds?.width)
+  const height = Number(bounds?.height)
+  if (!(capture.width > 0) || !(capture.height > 0) || !(width > 0) || !(height > 0)) {
+    return null
+  }
+  const x = Number(point.x)
+  const y = Number(point.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  return { x: x * (width / capture.width), y: y * (height / capture.height) }
+}
+
+/**
+ * Screen point for the overlay: window-local x/y plus desktop screenX/screenY.
+ * `bounds` are physical desktop pixels, so no DIP conversion is needed here.
+ */
+function screenPoint(local, bounds) {
+  if (!local) return null
+  const originX = Number(bounds?.x)
+  const originY = Number(bounds?.y)
+  return {
+    x: Math.round(local.x),
+    y: Math.round(local.y),
+    screenX: Math.round((Number.isFinite(originX) ? originX : 0) + local.x),
+    screenY: Math.round((Number.isFinite(originY) ? originY : 0) + local.y),
+  }
+}
+
+/**
+ * Resolve the visual action point and the target metadata the overlay needs.
+ * Element refs use the latest cached snapshot frame; coordinates use the
+ * capture image scale; everything else falls back to the window center.
+ */
+function visualMeta({ window, lease, action, ref, x, y, captureId, to }) {
+  const bounds = window.bounds ?? {}
+  const detail = resolveDetail(lease, window.app)
+  const frame = ref ? cachedElementFrame(window, ref) : null
+  let local = frameCenter(frame)
+  if (!local && (action === 'click' || action === 'drag')) {
+    const pixel = action === 'drag'
+      ? to
+      : (Number.isFinite(Number(x)) && Number.isFinite(Number(y)) ? { x, y } : null)
+    local = imagePointToWindow(pixel, captureInfo(captureId), bounds)
+  }
+  if (!local) {
+    const width = Number(bounds.width)
+    const height = Number(bounds.height)
+    if (width > 0 && height > 0) local = { x: width / 2, y: height / 2 }
+  }
+  return {
+    action,
+    point: screenPoint(local, bounds),
+    app: window.app,
+    title: detail === 'structure' || detail === 'none'
+      ? HIDDEN_TITLE
+      : String(window.title ?? ''),
+    bounds: bounds && typeof bounds === 'object' ? { ...bounds } : null,
+    detail,
+    minimized: Boolean(window.minimized),
+    onScreen: Boolean(window.onScreen),
+  }
+}
+
+/** Attach visual metadata without changing the JSON/act wire shape. */
+function withVisualMeta(response, meta) {
+  Object.defineProperty(response, 'actionVisual', {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+  })
+  return response
+}
+
 /** 公共前置：驱动、时钟、租约存活、delivery。 */
 function begin({ driver, lease, now, delivery }) {
   if (!driver || typeof driver.call !== 'function') bad('act requires a driver')
@@ -506,7 +594,15 @@ export async function click({
     if (clickCount) args.count = clickCount
 
     const result = await dispatch({ driver, tool: 'click', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'click',
+      ref: refText,
+      x,
+      y,
+      captureId: captureText,
+    }))
   })
 }
 
@@ -560,7 +656,12 @@ export async function typeText({
     if (typeof replace === 'boolean' && supportsReplace(driver)) args.replace = replace
 
     const result = await dispatch({ driver, tool: 'type_text', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'type',
+      ref: refText,
+    }))
   })
 }
 
@@ -602,7 +703,11 @@ export async function pressKey({
     if (mods.length > 0) args.modifiers = mods
 
     const result = await dispatch({ driver, tool: 'press_key', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'key',
+    }))
   })
 }
 
@@ -647,7 +752,12 @@ export async function scroll({
     if (refText) args.element_token = refText
 
     const result = await dispatch({ driver, tool: 'scroll', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'scroll',
+      ref: refText,
+    }))
   })
 }
 
@@ -706,7 +816,13 @@ export async function drag({
     }
 
     const result = await dispatch({ driver, tool: 'drag', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'drag',
+      to: end,
+      captureId: captureText,
+    }))
   })
 }
 
@@ -743,7 +859,11 @@ export async function invokeMenu({
     const args = { ...baseArgs(window, mode), path: menuPath }
 
     const result = await dispatch({ driver, tool: 'invoke_menu', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'menu',
+    }))
   })
 }
 
@@ -786,6 +906,11 @@ export async function setValue({
     const args = { ...baseArgs(window, mode), element_token: refText, value }
 
     const result = await dispatch({ driver, tool: 'set_value', args })
-    return actionResponse(mode, result)
+    return withVisualMeta(actionResponse(mode, result), visualMeta({
+      window,
+      lease,
+      action: 'set_value',
+      ref: refText,
+    }))
   })
 }

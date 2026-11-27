@@ -178,17 +178,30 @@ function recordVisualObserve(visual, result, lease, requestedDetail) {
       bounds: result.bounds,
       detail: result.detail ?? effectiveDetail(lease, result.app, requestedDetail),
       mode: 'observe',
+      minimized: result.minimized,
+      onScreen: result.onScreen,
     })
   } catch {
     // Visual state is advisory, never an authority.
   }
 }
 
-function recordVisualAction(visual, actionName, args, lease) {
+function recordVisualAction(visual, actionName, args, lease, meta) {
   if (!visual || typeof visual.action !== 'function') return
   if (!args || typeof args !== 'object' || !args.target) return
   try {
-    visual.action({ leaseId: lease?.id, target: args.target, action: actionName })
+    visual.action({
+      leaseId: lease?.id,
+      target: args.target,
+      action: actionName,
+      point: meta?.point,
+      app: meta?.app,
+      title: meta?.title,
+      bounds: meta?.bounds,
+      detail: meta?.detail,
+      minimized: meta?.minimized,
+      onScreen: meta?.onScreen,
+    })
   } catch {
     // Visual state is advisory, never an authority.
   }
@@ -210,7 +223,7 @@ function actWithVisual(visual, actionName, run) {
   return async (args = {}, lease) => {
     try {
       const result = await run(args, lease)
-      recordVisualAction(visual, actionName, args, lease)
+      recordVisualAction(visual, actionName, args, lease, result?.actionVisual)
       return result
     } catch (error) {
       recordVisualBlocked(visual, args, lease, error)
