@@ -1,9 +1,11 @@
 # 宿主托管的可视化：黄色边框与虚拟焦点（评估）
 
 - 日期：2026-11-27
-- 状态：评估，未实现
+- 状态：评估，已选型；详细设计见 `docs/superpowers/specs/2026-11-27-desk-overlay-design.md`
+- 决策：**Electron 覆盖窗**（P1 不引入原生 helper；DWM 1px 边框作兜底）
 - 关联：
   - `docs/superpowers/specs/2026-11-27-desk-ooda-design.md`
+  - `docs/superpowers/specs/2026-11-27-desk-overlay-design.md`
   - `docs/superpowers/specs/2026-11-26-gui-kit-design.md`
 
 ## 1. 要解决的问题
