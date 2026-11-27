@@ -83,8 +83,15 @@ export function registerLookWindow(ctx, {
     },
     project: (out) => {
       if (out?.ok && Array.isArray(out.windows)) {
-        const list = out.windows.slice(0, 8).map((w) => `${w.app}「${w.title}」`).join('、')
-        return { text: out.windows.length ? `看到 ${out.windows.length} 个窗口：${list}` : '没有能看的窗口。' }
+        // 带上 id：host_look/host_click 需要 windowId，只给名字她拿不到句柄。
+        const list = out.windows.slice(0, 8)
+          .map((w) => `${w.app}「${w.title}」(id=${w.id})`)
+          .join('、')
+        return {
+          text: out.windows.length
+            ? `看到 ${out.windows.length} 个窗口：${list}（id 可直接给 host_look）`
+            : '没有能看的窗口。',
+        }
       }
       if (out?.ok && out.path) return { text: `看一眼：〔${out.path}〕（用 read_image 看）` }
       return { text: out?.message || failText(out?.code) }

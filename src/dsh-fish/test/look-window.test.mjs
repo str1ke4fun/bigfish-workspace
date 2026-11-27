@@ -35,6 +35,9 @@ test('无 windowId 时列白名单窗口，structure 标题隐藏', async () => 
   assert.equal(r.windows.length, 1)
   assert.equal(r.windows[0].app, 'Code.exe')
   assert.equal(r.windows[0].title, '[标题已隐藏]')
+  // host_look 要 windowId；列表文本必须把 id 递给她，否则她只能拿名字猜。
+  const text = defs.get('look_window').project(r).text
+  assert.match(text, /id=1/)
 })
 
 test('按 windowId 抓帧会落盘并返回路径', async () => {
