@@ -217,8 +217,8 @@ function driverCodeOf(result) {
  *
  * @param {object} ctx 宿主工具上下文
  * @param {{
- *   hostCua: object, root?: string, config?: object, guard?: object,
- *   screen?: object, tasks?: object[]|Function,
+ *   hostCua: object, root?: string, config?: object, getConfig?: Function,
+ *   guard?: object, screen?: object, tasks?: object[]|Function,
  *   listDisplays?: Function, probe?: object|Function,
  *   startWatcher?: Function, saveImage?: Function, log?: Function,
  * }} deps
@@ -227,6 +227,7 @@ export function registerDeskTools(ctx, {
   hostCua,
   root,
   config = {},
+  getConfig = null,
   guard = {},
   screen = null,
   tasks = [],
@@ -236,9 +237,49 @@ export function registerDeskTools(ctx, {
   saveImage = defaultSaveImage,
   log = () => {},
 } = {}) {
-  const cfg = config?.hostCua ?? {}
-  const allow = Array.isArray(cfg.apps) ? cfg.apps : [...DEFAULT_HOST_APPS]
-  const deny = Array.isArray(cfg.deny) ? cfg.deny : [...DEFAULT_HOST_DENY]
+  // 应用白名单/粒度/输入许可每次都从当前配置取；工作台 /config 写盘后不用重启。
+  let liveConfig = config && typeof config === 'object' && !Array.isArray(config) ? config : {}
+
+  function asConfigObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) && typeof value.then !== 'function'
+      ? value
+      : null
+  }
+
+  async function refreshConfig() {
+    if (typeof getConfig !== 'function') return liveConfig
+    let value
+    try { value = getConfig() } catch { return liveConfig }
+    const direct = asConfigObject(value)
+    if (direct) {
+      liveConfig = direct
+      return liveConfig
+    }
+    if (value && typeof value.then === 'function') {
+      try {
+        const next = await value
+        const picked = asConfigObject(next)
+        if (picked) liveConfig = picked
+      } catch { /* 保留上一份配置 */ }
+    }
+    return liveConfig
+  }
+
+  function cfgNow() {
+    const hc = liveConfig?.hostCua
+    return hc && typeof hc === 'object' && !Array.isArray(hc) ? hc : {}
+  }
+
+  function allowNow() {
+    const cfg = cfgNow()
+    return Array.isArray(cfg.apps) ? cfg.apps : [...DEFAULT_HOST_APPS]
+  }
+
+  function denyNow() {
+    const cfg = cfgNow()
+    return Array.isArray(cfg.deny) ? cfg.deny : [...DEFAULT_HOST_DENY]
+  }
+
   const disposers = []
 
   // ---- 授权/后端闸门 ----
@@ -270,6 +311,7 @@ export function registerDeskTools(ctx, {
 
   async function run(fn) {
     try {
+      await refreshConfig()
       return await fn()
     } catch (err) {
       return errorResponse(err)
@@ -288,7 +330,7 @@ export function registerDeskTools(ctx, {
   }
 
   async function currentDisplay(displays) {
-    const wanted = cfg.display
+    const wanted = cfgNow().display
     if (wanted && typeof wanted === 'object' && !Array.isArray(wanted)) return wanted
     const id = typeof wanted === 'string' ? wanted.trim() : ''
     const rowsList = Array.isArray(displays) ? displays : []
@@ -311,11 +353,11 @@ export function registerDeskTools(ctx, {
   }
 
   function appAllowed(app) {
-    return isHostAppAllowed(app, { allow, deny })
+    return isHostAppAllowed(app, { allow: allowNow(), deny: denyNow() })
   }
 
   function summaryOf(target, detail) {
-    const level = detail ?? resolveDetail(target.app, cfg)
+    const level = detail ?? resolveDetail(target.app, cfgNow())
     return {
       windowId: target.windowId,
       pid: target.pid,
@@ -376,7 +418,7 @@ export function registerDeskTools(ctx, {
   async function resolveOne(args = {}) {
     // 托管屏是目标解析的边界：配置了屏但读不到列表时不能把 pool 放宽到
     // 所有显示器，必须 fail closed。
-    const wantedDisplay = cfg.display
+    const wantedDisplay = cfgNow().display
     let display = null
     if (wantedDisplay && typeof wantedDisplay === 'object' && !Array.isArray(wantedDisplay)) {
       display = wantedDisplay
@@ -434,7 +476,7 @@ export function registerDeskTools(ctx, {
   }
 
   async function lookAt(target, args = {}) {
-    const granted = resolveDetail(target.app, cfg)
+    const granted = resolveDetail(target.app, cfgNow())
     const narrowed = narrowDetail(granted, args.detail)
     if (narrowed.code) return fail(narrowed.code)
     const detail = narrowed.detail
@@ -505,6 +547,7 @@ export function registerDeskTools(ctx, {
 
   // ---- 动作 ----
   function checkText(text) {
+    const cfg = cfgNow()
     const maxChars = Number(cfg.maxTextChars) > 0 ? Number(cfg.maxTextChars) : 2000
     if (!hasText(text)) return fail('BAD_ARGS', '没有要输入的文字')
     if (text.length > maxChars) return fail('BAD_ARGS', `一次最多输入 ${maxChars} 个字符`)
@@ -777,7 +820,7 @@ export function registerDeskTools(ctx, {
         if (!displayInfo.ok) {
           state.displaysError = displayInfo.code
           // 托管屏配置了却读不到列表：无法判断窗口归属，别把整池窗口当托管。
-          if (cfg.display) state.windows = []
+          if (cfgNow().display) state.windows = []
         }
         state.text = textOf(state)
         return state
@@ -883,7 +926,7 @@ export function registerDeskTools(ctx, {
         if (action === 'start') {
           const resolved = await resolveOne(args)
           if (!resolved.ok) return resolved
-          const detail = resolveDetail(resolved.target.app, cfg)
+          const detail = resolveDetail(resolved.target.app, cfgNow())
           if (!IMAGE_DETAILS.has(detail)) return fail('MODE_DENIED', '这个应用只允许看结构，不给帧像素')
           // 一个工具实例同时只保留一路流：先停旧的，再开新的。
           if (framesId) await stopFramesQuietly()
@@ -955,6 +998,7 @@ export function registerDeskTools(ctx, {
         const resolved = await resolveOne(args)
         if (!resolved.ok) return resolved
         const target = resolved.target
+        const cfg = cfgNow()
         if (resolveDetail(target.app, cfg) === 'none') return fail('DETAIL_NONE')
         if (resolveInput(target.app, cfg) !== 'allow') return fail('INPUT_DENIED')
 

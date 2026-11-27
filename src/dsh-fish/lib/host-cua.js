@@ -129,6 +129,8 @@ function dayKey(ms) {
  * @param {Function} [opts.createClient]
  * @param {Function} [opts.createGuiKitClient]
  * @param {Function} [opts.listDisplays] 显示器枚举（deskStatus 用；测试可注入）
+ * @param {Function} [opts.getConfig] 每次取当前配置；同步对象或 Promise 都可。
+ *   工作台 `/config` 写盘后无需重启，下一次状态/租约就会读到新值。
  */
 export function createHostCua({
   root,
@@ -140,15 +142,77 @@ export function createHostCua({
   createClient = createMcpStdioClient,
   createGuiKitClient = createGuiKitHttpClient,
   listDisplays: listDisplaysFn = defaultListDisplays,
+  getConfig = null,
 } = {}) {
-  const cfg = config?.hostCua ?? {}
-  const backend = cfg.backend === 'gui-kit' ? 'gui-kit' : 'embedded'
-  const ttlMs = Number.isFinite(Number(cfg.ttlMs)) && Number(cfg.ttlMs) > 0 ? Number(cfg.ttlMs) : 15 * 60_000
+  const bootCfg = config?.hostCua ?? {}
+  const backend = bootCfg.backend === 'gui-kit' ? 'gui-kit' : 'embedded'
+  const ttlMs = Number.isFinite(Number(bootCfg.ttlMs)) && Number(bootCfg.ttlMs) > 0 ? Number(bootCfg.ttlMs) : 15 * 60_000
   const budget = budgetOf(config)
-  const guiKitSettings = cfg.guiKit && typeof cfg.guiKit === 'object' && !Array.isArray(cfg.guiKit) ? cfg.guiKit : {}
+  const guiKitSettings = bootCfg.guiKit && typeof bootCfg.guiKit === 'object' && !Array.isArray(bootCfg.guiKit) ? bootCfg.guiKit : {}
   const guiKitUrl = String(
-    guiKitSettings.url ?? cfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? DEFAULT_GUI_KIT_URL,
+    guiKitSettings.url ?? bootCfg.guiKitUrl ?? process.env.GUI_KIT_URL ?? DEFAULT_GUI_KIT_URL,
   ).trim()
+
+  // ---- 实时配置（工作台 /config 写盘后不用重启） ----
+  // 注入的 getConfig 可能是同步对象（测试）也可能是 Promise（fishCore.config.get）。
+  // 同步值立刻用；Promise 在后台刷新，下一次读取就拿到；读失败/返回 null 时
+  // 保留上一份配置（初始就是启动配置）。
+  let liveConfig = config && typeof config === 'object' && !Array.isArray(config) ? config : {}
+  let configRefreshing = false
+
+  function asConfigObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) && typeof value.then !== 'function'
+      ? value
+      : null
+  }
+
+  function refreshConfigNow() {
+    if (typeof getConfig !== 'function') return liveConfig
+    if (configRefreshing) return liveConfig
+    let value
+    try { value = getConfig() } catch { return liveConfig }
+    const direct = asConfigObject(value)
+    if (direct) {
+      liveConfig = direct
+      return liveConfig
+    }
+    if (value && typeof value.then === 'function') {
+      configRefreshing = true
+      Promise.resolve(value)
+        .then((next) => {
+          const picked = asConfigObject(next)
+          if (picked) liveConfig = picked
+        })
+        .catch(() => { /* 保留上一份配置 */ })
+        .finally(() => { configRefreshing = false })
+    }
+    return liveConfig
+  }
+
+  async function refreshConfig() {
+    if (typeof getConfig !== 'function') return liveConfig
+    let value
+    try { value = getConfig() } catch { return liveConfig }
+    const direct = asConfigObject(value)
+    if (direct) {
+      liveConfig = direct
+      return liveConfig
+    }
+    if (value && typeof value.then === 'function') {
+      try {
+        const next = await value
+        const picked = asConfigObject(next)
+        if (picked) liveConfig = picked
+      } catch { /* 保留上一份配置 */ }
+    }
+    return liveConfig
+  }
+
+  function cfgNow() {
+    const rootConfig = refreshConfigNow()
+    const hc = rootConfig?.hostCua
+    return hc && typeof hc === 'object' && !Array.isArray(hc) ? hc : {}
+  }
   // 控制 token 只在 gui-kit 后端真正用到时才读盘，避免 embedded 模式也去碰用户主目录。
   // 优先级：环境变量 GUI_KIT_TOKEN → 显式 tokenFile → ~/.gui-kit/token。
   // 配置里的内联 `token` 不再支持：配置会被原样读出/展示，不能当秘密存放。
@@ -228,12 +292,15 @@ export function createHostCua({
 
   /** 把 dsh-fish 的授权配置原样写进租约；observe 不带 input。 */
   function buildLeaseSpec({ leaseMode, actor, ttlMs: leaseTtl }) {
+    const cfg = cfgNow()
     const allow = Array.isArray(cfg.apps) ? cfg.apps : [...DEFAULT_HOST_APPS]
     const deny = Array.isArray(cfg.deny) ? cfg.deny : [...DEFAULT_HOST_DENY]
     const spec = {
       mode: leaseMode,
       actor: String(actor ?? '').slice(0, 200),
       ttlMs: leaseTtl,
+      profile: profileOf(),
+      display: cfg.display ?? null,
       apps: { allow: [...allow], deny: [...deny] },
       detail: enumMapOf(cfg.detail, DETAIL_VALUES),
       defaultDetail: DETAIL_VALUES.has(cfg.defaultDetail) ? cfg.defaultDetail : 'structure',
@@ -355,6 +422,7 @@ export function createHostCua({
   })
 
   function appStatus() {
+    const cfg = cfgNow()
     const allow = Array.isArray(cfg.apps) ? cfg.apps : [...DEFAULT_HOST_APPS]
     const deny = Array.isArray(cfg.deny) ? cfg.deny : [...DEFAULT_HOST_DENY]
     return allow
@@ -425,6 +493,8 @@ export function createHostCua({
       driver: backend === 'gui-kit' ? guiKitDriverStatus() : embeddedDriverStatus(),
       apps: appStatus(),
       actions: actionsStatus(),
+      profile: profileOf(),
+      session: sessionOf(),
       lastError,
     }
     if (backend === 'gui-kit') out.backend = 'gui-kit'
@@ -432,11 +502,12 @@ export function createHostCua({
   }
 
   function profileOf() {
-    return typeof cfg.profile === 'string' && cfg.profile.trim() ? cfg.profile.trim() : 'assist'
+    const profile = cfgNow().profile
+    return typeof profile === 'string' && profile.trim() ? profile.trim() : 'assist'
   }
 
   function sessionOf() {
-    const raw = cfg.session
+    const raw = cfgNow().session
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       return { id: String(raw.id ?? ''), title: String(raw.title ?? '') }
     }
@@ -449,7 +520,7 @@ export function createHostCua({
    * 表示「已经枚举过但拿不到」，不能再偷偷枚举第二次。
    */
   async function displayOf(known) {
-    const wanted = cfg.display
+    const wanted = cfgNow().display
     if (wanted && typeof wanted === 'object' && !Array.isArray(wanted)) return wanted
     const id = typeof wanted === 'string' ? wanted.trim() : ''
     let list
@@ -498,15 +569,28 @@ export function createHostCua({
    * 调用方传入 `displays` 时复用那份列表，避免 desk_state 一次调用枚举两次。
    */
   async function deskStatus({ displays } = {}) {
+    // 先取一次最新配置：status/display/visual 都基于同一份快照。
+    await refreshConfig()
     const base = status()
     const [display, view] = await Promise.all([displayOf(displays), visual()])
+    const remainingMs = Number(base.remainingMs)
+    const expiresAt = Number(base.expiresAt)
+    const lease = backend === 'gui-kit' && base.mode !== 'off' && Number.isFinite(remainingMs)
+      ? {
+        remainingMs: Math.max(0, remainingMs),
+        expiresAt: Number.isFinite(expiresAt) ? Math.max(0, expiresAt) : 0,
+      }
+      : null
     return {
       ...base,
+      backend,
       profile: profileOf(),
       session: sessionOf(),
       display,
       candidates: view.candidates,
       targets: view.targets,
+      lastAction: view.lastAction ?? null,
+      lease,
       lastTarget,
     }
   }
@@ -549,7 +633,7 @@ export function createHostCua({
   }
 
   async function resolveDriverExe() {
-    const explicit = String(cfg.exe ?? '').trim()
+    const explicit = String(bootCfg.exe ?? '').trim()
     if (explicit) return winPathToWsl(explicit)
     const reg = await readJson(join(root, 'host-cua.json'), null)
     const reported = String(reg?.exe ?? '').trim()
@@ -669,6 +753,9 @@ export function createHostCua({
    * 竞态下新租约立即撤销，不写成 activeLeaseId。
    */
   async function mintGuiKitLease({ leaseMode, actor }) {
+    // 租约是配置上限的应用点：先读最新配置，避免白名单/档位/屏幕停在启动快照。
+    // 没注入 getConfig 时不额外让出一个 tick，保持旧的签发时序。
+    if (typeof getConfig === 'function') await refreshConfig()
     // observe -> managed 不能原地升级；先撤掉旧租约，再签新的。
     if (activeLeaseId) await revokeActiveLease('restart')
     const created = await guiKitClient().createLease(

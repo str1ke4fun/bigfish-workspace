@@ -314,3 +314,54 @@ test('deskStatus 复用调用方传入的显示器列表，不重复枚举', asy
   assert.equal(listCalls, 1)
   assert.equal(fetched.display.id, PRIMARY.id)
 })
+
+test('getConfig 实时更新 status/deskStatus/租约 spec，不重建服务', async () => {
+  let live = {
+    hostCua: {
+      backend: 'gui-kit',
+      profile: 'assist',
+      apps: ['Code.exe'],
+      display: PRIMARY.id,
+    },
+  }
+  const specs = []
+  const svc = createHostCua({
+    root: '/tmp/host-cua-test',
+    config: live,
+    getConfig: () => live,
+    createGuiKitClient: () => ({
+      async state() { return { ok: true, driver: null } },
+      async createLease(spec) { specs.push(spec); return { lease: { id: 'lse_live', mode: spec.mode } } },
+      async revokeLease() { return { ok: true } },
+      async setDriver() { return { ok: true } },
+      async visual() { return { targets: [], candidates: [], lastAction: null, leases: [] } },
+    }),
+    listDisplays: async () => [PRIMARY, SECOND],
+  })
+
+  assert.equal(svc.petState().profile, 'assist')
+  assert.equal(svc.status().profile, 'assist')
+  assert.deepEqual(svc.status().apps.map((a) => a.app), ['Code.exe'])
+  assert.equal((await svc.deskStatus()).display.id, PRIMARY.id)
+
+  live = {
+    hostCua: {
+      backend: 'gui-kit',
+      profile: 'worker',
+      apps: ['notepad.exe'],
+      display: SECOND.id,
+    },
+  }
+  assert.equal(svc.petState().profile, 'worker')
+  assert.equal(svc.status().profile, 'worker')
+  assert.deepEqual(svc.status().apps.map((a) => a.app), ['notepad.exe'])
+  const state = await svc.deskStatus()
+  assert.equal(state.profile, 'worker')
+  assert.equal(state.display.id, SECOND.id)
+
+  await svc.setMode({ mode: 'managed', actor: 'workbench' })
+  assert.equal(specs.length, 1)
+  assert.equal(specs[0].profile, 'worker')
+  assert.equal(specs[0].display, SECOND.id)
+  assert.deepEqual(specs[0].apps.allow, ['notepad.exe'])
+})

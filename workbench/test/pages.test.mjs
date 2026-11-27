@@ -272,3 +272,18 @@ test('桌宠页 profile / 屏幕 / 白名单只 patch hostCua，不改页面 id/
   assert.match(s, /stopVisualPoll/)
   assert.match(s, /pagehide/)
 })
+
+test('桌宠页白名单 trim/去重，保存失败保留输入，轮询不重建候选 DOM', () => {
+  const s = src('pet.js')
+  assert.match(s, /function parseHostCuaApps/)
+  assert.match(s, /split\(\/\\r\?\\n\//)
+  assert.match(s, /seen\.has\(name\)/)
+  assert.match(s, /输入还留着/)
+  // 失败后重新置 dirty，防止配置回填覆盖用户文本。
+  assert.match(s, /保存失败时不改 textarea[\s\S]*SPEC\.hostCuaAppsDirty = true/)
+  // 保存成功但用户在请求期间又改了，也不覆盖。
+  assert.match(s, /keepUserText/)
+  // 内容签名不变时不重建列表，避免把「加入白名单」按钮换掉。
+  assert.match(s, /hostCuaCandidatesSignature/)
+  assert.match(s, /hostCuaTargetsSignature/)
+})

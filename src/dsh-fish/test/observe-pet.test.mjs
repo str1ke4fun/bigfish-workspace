@@ -565,3 +565,88 @@ test('host-cua 路由：状态可读，pet 只能停，pet/state 带紧凑视图
   assert.equal(pet.body.hostCua.actionCount, 2)
   assert.equal(pet.body.hostCua.mode, 'observe')
 })
+
+test('/host-cua/visual 返回 §5.2 形状，POST 405', async () => {
+  const ctx = fakeCtx()
+  ctx.cfg.connection = { requestRejection: () => null }
+  const screen = { status: () => ({ on: true, mode: 'work' }) }
+  const hostCua = {
+    deskStatus: async () => ({
+      ok: true,
+      mode: 'managed',
+      backend: 'gui-kit',
+      remainingMs: 1000,
+      expiresAt: 2000,
+      session: { id: 'sess-1', title: 'home' },
+      display: { id: 'D1', name: '主屏' },
+      targets: [{ windowId: 11, app: 'Code.exe' }],
+      candidates: [{ windowId: 77, app: 'notepad.exe', status: 'denied' }],
+      lastAction: { tool: 'act.click' },
+      lease: { remainingMs: 1000, expiresAt: 2000 },
+    }),
+  }
+  registerObserve(ctx, { root: '/tmp/fish-pet-unused', petView: createPetView(), hostCua, screen })
+
+  const res = await callRoute(ctx.routes, '/host-cua/visual', 'GET')
+  assert.equal(res.status, 200)
+  assert.equal(res.body.ok, true)
+  assert.equal(res.body.managed, true)
+  assert.equal(res.body.backend, 'gui-kit')
+  assert.deepEqual(res.body.session, { id: 'sess-1', title: 'home' })
+  assert.deepEqual(res.body.lease, { remainingMs: 1000, expiresAt: 2000 })
+  assert.equal(res.body.targets[0].app, 'Code.exe')
+  assert.equal(res.body.candidates[0].status, 'denied')
+  assert.equal(res.body.lastAction.tool, 'act.click')
+  assert.equal(res.body.display.id, 'D1')
+  assert.deepEqual(res.body.screen, { on: true, mode: 'work' })
+  assert.equal(res.body.overlay, null)
+
+  const post = await callRoute(ctx.routes, '/host-cua/visual', 'POST', {})
+  assert.equal(post.status, 405)
+})
+
+test('/host-cua/visual 在 off / embedded 时 managed=false，不造租约', async () => {
+  const makeCtx = () => {
+    const ctx = fakeCtx()
+    ctx.cfg.connection = { requestRejection: () => null }
+    return ctx
+  }
+
+  const offCtx = makeCtx()
+  registerObserve(offCtx, {
+    root: '/tmp/fish-pet-unused',
+    petView: createPetView(),
+    hostCua: {
+      deskStatus: async () => ({
+        ok: true, mode: 'off', backend: 'gui-kit',
+        remainingMs: 0, expiresAt: 0,
+        targets: [{ app: 'Code.exe' }], candidates: [{ app: 'notepad.exe' }],
+      }),
+    },
+  })
+  const off = await callRoute(offCtx.routes, '/host-cua/visual', 'GET')
+  assert.equal(off.status, 200)
+  assert.equal(off.body.managed, false)
+  assert.equal(off.body.lease, null)
+  assert.deepEqual(off.body.targets, [])
+  assert.deepEqual(off.body.candidates, [])
+
+  const embeddedCtx = makeCtx()
+  registerObserve(embeddedCtx, {
+    root: '/tmp/fish-pet-unused',
+    petView: createPetView(),
+    hostCua: {
+      deskStatus: async () => ({
+        ok: true, mode: 'managed', backend: 'embedded',
+        remainingMs: 1000, expiresAt: 2000,
+        targets: [{ app: 'Code.exe' }], candidates: [{ app: 'notepad.exe' }],
+      }),
+    },
+  })
+  const embedded = await callRoute(embeddedCtx.routes, '/host-cua/visual', 'GET')
+  assert.equal(embedded.body.managed, false)
+  assert.equal(embedded.body.backend, 'embedded')
+  assert.equal(embedded.body.lease, null)
+  assert.deepEqual(embedded.body.targets, [])
+  assert.deepEqual(embedded.body.candidates, [])
+})

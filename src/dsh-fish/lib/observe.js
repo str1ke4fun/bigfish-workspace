@@ -899,6 +899,49 @@ export function registerObserve(ctx, deps = {}) {
       const out = typeof svc.deskStatus === 'function' ? await svc.deskStatus() : svc.status()
       return send(res, 200, out)
     }],
+    // 视觉快照（覆盖层/工作台候选与当前托管）：off/embedded 也回 200，
+    // 但 managed=false、targets/candidates 为空，不凭空造租约。
+    ['/host-cua/visual', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+      const svc = deps.hostCua
+      let source = {}
+      try {
+        source = typeof svc?.deskStatus === 'function'
+          ? await svc.deskStatus()
+          : (typeof svc?.status === 'function' ? svc.status() : {})
+      } catch (err) {
+        return send(res, 500, { error: String(err?.message ?? err).slice(0, 200) })
+      }
+      const backend = source?.backend === 'gui-kit' ? 'gui-kit' : 'embedded'
+      const managed = backend === 'gui-kit' && String(source?.mode ?? 'off') !== 'off'
+      let lease = null
+      if (managed) {
+        if (source?.lease && typeof source.lease === 'object' && !Array.isArray(source.lease)) {
+          lease = {
+            remainingMs: Math.max(0, Number(source.lease.remainingMs) || 0),
+            expiresAt: Math.max(0, Number(source.lease.expiresAt) || 0),
+          }
+        } else if (Number.isFinite(Number(source?.remainingMs))) {
+          lease = {
+            remainingMs: Math.max(0, Number(source.remainingMs) || 0),
+            expiresAt: Math.max(0, Number(source.expiresAt) || 0),
+          }
+        }
+      }
+      return send(res, 200, {
+        ok: true,
+        managed,
+        backend,
+        session: source?.session && typeof source.session === 'object' ? source.session : { id: '', title: '' },
+        lease,
+        targets: managed && Array.isArray(source?.targets) ? source.targets : [],
+        lastAction: source?.lastAction ?? null,
+        display: source?.display ?? null,
+        candidates: managed && Array.isArray(source?.candidates) ? source.candidates : [],
+        screen: typeof deps.screen?.status === 'function' ? deps.screen.status() : null,
+        overlay: typeof deps.overlay?.status === 'function' ? deps.overlay.status() : null,
+      })
+    }],
     // 显示器枚举：托管模式 off/observe/managed 都能读——屏幕清单不是租约能力。
     // 拿不到就如实回 ok:false，不编一份假列表。
     ['/host-cua/displays', async (req, res) => {

@@ -606,12 +606,11 @@ async function loadHostCuaConfig() {
   const hc = r.data?.config?.hostCua
   if (!hc || typeof hc !== 'object' || Array.isArray(hc)) return false
   SPEC.hostCuaConfigLoaded = true
-  SPEC.hostCuaConfigApps = Array.isArray(hc?.apps) ? hc.apps.slice() : []
   SPEC.hostCuaConfigProfile = typeof hc?.profile === 'string' ? hc.profile.trim() : ''
   SPEC.hostCuaConfigDisplay = hc?.display && typeof hc.display === 'object' && !Array.isArray(hc.display)
     ? String(hc.display.id ?? '').trim()
     : (typeof hc?.display === 'string' ? hc.display.trim() : '')
-  applyHostCuaAppsText(SPEC.hostCuaConfigApps)
+  applyHostCuaAppsText(hc?.apps)
   if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
   else { renderHostCuaProfile(null); renderHostCuaDisplay(null) }
   return true
@@ -644,14 +643,12 @@ async function loadHostCuaDisplays() {
   SPEC.hostCuaDisplaysLoading = false
   if (!r.ok || r.data?.ok === false) {
     SPEC.hostCuaDisplays = []
-    SPEC.hostCuaDisplaysError = true
     SPEC.hostCuaDisplayNote.textContent = `读不到显示器${r.data?.error ? `（${r.data.error}）` : ''}；屏幕选择暂不可用。`
     if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
     else renderHostCuaDisplay(null)
     return
   }
   SPEC.hostCuaDisplays = Array.isArray(r.data?.displays) ? r.data.displays : []
-  SPEC.hostCuaDisplaysError = SPEC.hostCuaDisplays.length === 0
   SPEC.hostCuaDisplayNote.textContent = SPEC.hostCuaDisplays.length
     ? ''
     : '读不到显示器（枚举结果为空）；屏幕选择暂不可用。'
@@ -717,7 +714,9 @@ function renderHostCuaDisplay(s) {
       }))
     }
   }
-  if (currentId) SPEC.hostCuaDisplaySelect.value = currentId
+  if (currentId && document.activeElement !== SPEC.hostCuaDisplaySelect) {
+    SPEC.hostCuaDisplaySelect.value = currentId
+  }
   SPEC.hostCuaDisplaySelect.disabled = !list.length && !currentId
 }
 
@@ -772,21 +771,28 @@ function parseHostCuaApps(text) {
 
 async function saveHostCuaApps(prefix = '') {
   const apps = parseHostCuaApps(SPEC.hostCuaAppsInput.value)
+  // 提交后先清掉 dirty；请求期间用户再输入会重新置 true，成功时才不会被旧响应覆盖。
+  SPEC.hostCuaAppsDirty = false
   SPEC.hostCuaAppsSave.disabled = true
   SPEC.hostCuaAppsNote.textContent = '正在保存白名单…'
   const r = await postFish('config', { hostCua: { apps: apps } })
   SPEC.hostCuaAppsSave.disabled = false
   if (!r.ok || r.data?.ok === false) {
     // 保存失败时不改 textarea，用户输入原样保留。
+    SPEC.hostCuaAppsDirty = true
     SPEC.hostCuaAppsNote.textContent = `${writeError(r)}；输入还留着，可以再试。`
     return false
   }
   const saved = Array.isArray(r.data?.config?.hostCua?.apps) ? r.data.config.hostCua.apps : apps
   SPEC.hostCuaConfigLoaded = true
-  SPEC.hostCuaConfigApps = saved.slice()
-  SPEC.hostCuaAppsDirty = false
-  SPEC.hostCuaAppsInput.value = saved.join('\n')
-  SPEC.hostCuaAppsNote.textContent = `${prefix || '白名单已保存'}：${saved.length ? saved.join('、') : '空（没有应用可托管）'}`
+  // 保存期间用户又改了或还停在输入框里：保留新文本，别拿旧响应覆盖。
+  const keepUserText = SPEC.hostCuaAppsDirty || document.activeElement === SPEC.hostCuaAppsInput
+  if (!keepUserText) {
+    SPEC.hostCuaAppsDirty = false
+    SPEC.hostCuaAppsInput.value = saved.join('\n')
+  }
+  const savedText = `${prefix || '白名单已保存'}：${saved.length ? saved.join('、') : '空（没有应用可托管）'}`
+  SPEC.hostCuaAppsNote.textContent = keepUserText ? `${savedText}；保存后又有改动，尚未保存。` : savedText
   await loadHostCuaMeta()
   return true
 }
@@ -844,61 +850,73 @@ function candidateTitle(candidate, status) {
 }
 
 function renderHostCuaVisual(data = {}, { fallback = false } = {}) {
-  SPEC.hostCuaVisual = data || {}
   const managed = String(SPEC.hostCuaData?.mode ?? 'off') !== 'off'
   const candidates = Array.isArray(data?.candidates) ? data.candidates : []
   const targets = Array.isArray(data?.targets) ? data.targets : []
   const source = fallback ? '（视觉快照不可达，先显示状态接口的数据）' : ''
 
-  clear(SPEC.hostCuaCandidates)
-  if (!candidates.length) {
-    SPEC.hostCuaCandidates.append(el('li', {
-      class: 'meta',
-      text: managed ? `没有新的候选窗口。${source}` : '托管没开，候选为空。',
-    }))
-  } else {
-    for (const candidate of candidates) {
-      const status = String(candidate?.status ?? '')
-      const label = CANDIDATE_STATUS_LABEL[status] || status || '未知状态'
-      const item = el('li', {},
-        el('div', { text: String(candidate?.app ?? '?') }),
-        el('div', { class: 'meta', text: `${candidateTitle(candidate, status)} · ${label}${status ? `（${status}）` : ''}` }),
-        candidate?.reason ? el('div', { class: 'meta', text: `原因：${String(candidate.reason)}` }) : null,
-      )
-      if (status === 'denied' && candidate?.app) {
-        item.append(el('button', {
-          class: 'small', type: 'button', text: '加入白名单',
-          onclick: () => { void addCandidateToWhitelist(String(candidate.app)) },
-        }))
+  // 内容没变就不重建 DOM：5 秒轮询不能把用户正点的「加入白名单」按钮换掉。
+  const candidateSignature = `${managed ? 1 : 0}|` + candidates.map((c) => (
+    `${c?.app}\u0000${c?.title}\u0000${c?.status}\u0000${c?.reason}\u0000${c?.windowId}`
+  )).join('|')
+  if (candidateSignature !== SPEC.hostCuaCandidatesSignature) {
+    SPEC.hostCuaCandidatesSignature = candidateSignature
+    clear(SPEC.hostCuaCandidates)
+    if (!candidates.length) {
+      SPEC.hostCuaCandidates.append(el('li', {
+        class: 'meta',
+        text: managed ? '没有新的候选窗口。' : '托管没开，候选为空。',
+      }))
+    } else {
+      for (const candidate of candidates) {
+        const status = String(candidate?.status ?? '')
+        const label = CANDIDATE_STATUS_LABEL[status] || status || '未知状态'
+        const item = el('li', {},
+          el('div', { text: String(candidate?.app ?? '?') }),
+          el('div', { class: 'meta', text: `${candidateTitle(candidate, status)} · ${label}${status ? `（${status}）` : ''}` }),
+          candidate?.reason ? el('div', { class: 'meta', text: `原因：${String(candidate.reason)}` }) : null,
+        )
+        if (status === 'denied' && candidate?.app) {
+          item.append(el('button', {
+            class: 'small', type: 'button', text: '加入白名单',
+            onclick: () => { void addCandidateToWhitelist(String(candidate.app)) },
+          }))
+        }
+        SPEC.hostCuaCandidates.append(item)
       }
-      SPEC.hostCuaCandidates.append(item)
     }
   }
   SPEC.hostCuaCandidatesNote.textContent = candidates.length
     ? `共 ${candidates.length} 个候选；接管由她通过 desk_claim 决定。${source}`
-    : (fallback ? `候选暂时读不到。${source}` : '')
+    : (fallback ? '视觉快照不可达，先显示状态接口的候选（当前为空）。' : '')
 
-  clear(SPEC.hostCuaTargets)
-  if (!targets.length) {
-    SPEC.hostCuaTargets.append(el('li', { class: 'meta', text: `现在没有托管的窗口。${source}` }))
-  } else {
-    for (const target of targets) {
-      const mode = String(target?.mode ?? '')
-      const modeLabel = mode === 'input' ? 'input · 可输入' : mode === 'observe' ? 'observe · 只看' : (mode || '未知')
-      const claim = [
-        target?.taskId ? `task ${target.taskId}` : '',
-        target?.claimedBy ? `claim ${target.claimedBy}` : '',
-      ].filter(Boolean).join(' · ')
-      const item = el('li', {},
-        el('div', { text: String(target?.app ?? '?') }),
-        el('div', { class: 'meta', text: `${candidateTitle(target, '')} · ${modeLabel}${claim ? ` · ${claim}` : ''}` }),
-      )
-      SPEC.hostCuaTargets.append(item)
+  const targetSignature = targets.map((t) => (
+    `${t?.app}\u0000${t?.title}\u0000${t?.mode}\u0000${t?.claimedBy}\u0000${t?.taskId}\u0000${t?.windowId}`
+  )).join('|')
+  if (targetSignature !== SPEC.hostCuaTargetsSignature) {
+    SPEC.hostCuaTargetsSignature = targetSignature
+    clear(SPEC.hostCuaTargets)
+    if (!targets.length) {
+      SPEC.hostCuaTargets.append(el('li', { class: 'meta', text: '现在没有托管的窗口。' }))
+    } else {
+      for (const target of targets) {
+        const mode = String(target?.mode ?? '')
+        const modeLabel = mode === 'input' ? 'input · 可输入' : mode === 'observe' ? 'observe · 只看' : (mode || '未知')
+        const claim = [
+          target?.taskId ? `task ${target.taskId}` : '',
+          target?.claimedBy ? `claim ${target.claimedBy}` : '',
+        ].filter(Boolean).join(' · ')
+        const item = el('li', {},
+          el('div', { text: String(target?.app ?? '?') }),
+          el('div', { class: 'meta', text: `${candidateTitle(target, '')} · ${modeLabel}${claim ? ` · ${claim}` : ''}` }),
+        )
+        SPEC.hostCuaTargets.append(item)
+      }
     }
   }
   SPEC.hostCuaTargetsNote.textContent = targets.length
     ? `共 ${targets.length} 个窗口在托管范围内。${source}`
-    : (fallback ? `当前托管暂时读不到。${source}` : '')
+    : (fallback ? '视觉快照不可达，先显示状态接口的托管范围（当前为空）。' : '')
 }
 
 async function loadHostCuaVisual() {
@@ -908,9 +926,13 @@ async function loadHostCuaVisual() {
   if (seq !== SPEC.hostCuaVisualSeq) return
   if (!r.ok || r.data?.ok === false) {
     SPEC.hostCuaVisualAvailable = false
-    // 状态接口本身也带 candidates/targets；视觉路由没上线时先用它，读不到才说读不到。
+    // 只更新候选/托管两块，不拿旧 status 重渲染整张卡：
+    // 否则故障期间可能把开始按钮按旧状态重新启用。
     if (SPEC.hostCuaData && Array.isArray(SPEC.hostCuaData.candidates) && Array.isArray(SPEC.hostCuaData.targets)) {
-      renderHostCua(SPEC.hostCuaData)
+      renderHostCuaVisual(
+        { candidates: SPEC.hostCuaData.candidates, targets: SPEC.hostCuaData.targets },
+        { fallback: true },
+      )
     } else {
       SPEC.hostCuaCandidatesNote.textContent = '读不到候选；接口不可达或版本较旧。'
       SPEC.hostCuaTargetsNote.textContent = '读不到当前托管；接口不可达或版本较旧。'

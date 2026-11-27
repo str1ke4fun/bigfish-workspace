@@ -231,8 +231,18 @@ export function apply(ctx, baseConfig = {}) {
   async function boot() {
     logBoot(root, `${VERSION} · ${process.version} · ${process.platform}`)
     const { config } = await loadConfig(root)
+    // host-cua / desk 工具每次用到配置时都现读：工作台 `/config` 写盘后不用重启。
+    // fishCore.config.get 是异步的；host-cua/desk-tools 会缓存 Promise 结果。
+    function getLiveConfig() {
+      try {
+        const live = fishCore?.config?.get?.()
+        return live ?? config
+      } catch {
+        return config
+      }
+    }
     // 宿主托管：状态机 + 驱动生命周期 + P0 PrintWindow。默认 off，工作台点击才开。
-    const hostCua = createHostCua({ root, config, log: (...a) => logger.warn(...a) })
+    const hostCua = createHostCua({ root, config, getConfig: getLiveConfig, log: (...a) => logger.warn(...a) })
     const printWindow = createPrintWindow({ log: (...a) => logger.warn(...a) })
     disposers.push(() => hostCua.dispose())
     // 她自己的房间必须先存在：她的会话 cwd 指向这里（不是 root），
@@ -611,6 +621,7 @@ export function apply(ctx, baseConfig = {}) {
           hostCua,
           root,
           config,
+          getConfig: getLiveConfig,
           guard: { looksLikeSecret, sanitizeForeign },
           screen,
           log: (...a) => logger.warn(...a),

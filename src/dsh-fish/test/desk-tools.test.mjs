@@ -403,6 +403,38 @@ test('配置了托管屏但枚举失败：目标解析 fail closed，desk_state 
   assert.deepEqual(state.windows, [])
 })
 
+test('desk 工具按 getConfig 实时读取应用白名单，不重建工具', async () => {
+  let live = {
+    hostCua: {
+      apps: ['Code.exe'],
+      deny: [],
+      detail: { 'Code.exe': 'full', 'notepad.exe': 'full' },
+      defaultDetail: 'structure',
+      input: { 'Code.exe': 'allow', 'notepad.exe': 'allow' },
+      defaultInput: 'deny',
+    },
+  }
+  const host = makeHost({
+    caps: {
+      'targets.list': async () => [codeWindow({ app: 'notepad.exe' })],
+      'observe.snapshot': async () => ({ snapshotId: 's1', captureId: 'c1', elements: [], image: null }),
+    },
+  })
+  const { defs } = setup(host, {
+    config: { hostCua: live.hostCua },
+    deps: { getConfig: () => live },
+  })
+
+  const denied = await defs.get('desk_look').execute({ app: 'notepad.exe' }, {})
+  assert.equal(denied.ok, false)
+  assert.equal(denied.code, 'TARGET_NOT_ALLOWED')
+
+  live = { hostCua: { ...live.hostCua, apps: ['notepad.exe'] } }
+  const allowed = await defs.get('desk_look').execute({ app: 'notepad.exe' }, {})
+  assert.equal(allowed.ok, true)
+  assert.equal(allowed.target.app, 'notepad.exe')
+})
+
 test('desk_watch start/next/stop，重新 start 先停旧流，dispose 也停', async () => {
   const calls = []
   let nextId = 1
