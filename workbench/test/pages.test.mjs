@@ -242,3 +242,33 @@ test('桌宠页有实验性托管入口，显示后端并可直达托管卡', ()
   assert.match(s, /去托管卡/)
   assert.match(s, /开启托管（实验）/)
 })
+
+test('桌宠页托管卡：profile、托管屏、白名单、候选、当前托管齐全', () => {
+  const s = src('pet.js')
+  for (const call of [
+    "fish('host-cua/status')", "fish('host-cua/displays')", "fish('host-cua/visual')",
+    "fish('config')", "postFish('config'",
+  ]) assert.ok(s.includes(call), call)
+  for (const k of [
+    'hostCua', 'profile', 'textarea', '保存白名单', '加入白名单', '候选', '当前托管',
+    'desk_state', 'desk_look', 'desk_claim', 'desk_dismiss', '读不到显示器',
+    'assist', 'worker', 'pilot',
+  ]) assert.ok(s.includes(k), k)
+  // denied 候选才有「加入白名单」入口；接管与否留给模型。
+  assert.match(s, /'denied'/)
+  assert.match(s, /addCandidateToWhitelist/)
+  assert.doesNotMatch(s, /innerHTML/)
+})
+
+test('桌宠页 profile / 屏幕 / 白名单只 patch hostCua，不改页面 id/nav', () => {
+  const s = src('pet.js')
+  assert.match(s, /postFish\('config',\s*\{\s*hostCua:\s*\{\s*profile:/)
+  assert.match(s, /postFish\('config',\s*\{\s*hostCua:\s*\{\s*display:/)
+  assert.match(s, /postFish\('config',\s*\{\s*hostCua:\s*\{\s*apps:/)
+  assert.match(s, /id:\s*'her-pet'/)
+  assert.match(s, /nav:\s*'her'/)
+  assert.match(s, /slug:\s*'pet'/)
+  // 候选轮询要能在离开 / 页面卸载时收掉。
+  assert.match(s, /stopVisualPoll/)
+  assert.match(s, /pagehide/)
+})

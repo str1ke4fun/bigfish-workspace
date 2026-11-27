@@ -57,7 +57,21 @@ const SIZES = [
 ]
 
 const POLL_MS = 3000
+const VISUAL_MS = 5000
 const RECENT_LIMIT = 5
+
+// Desk profile：只存配置，租约开合由后端/模型决定（见 desk-profiles 设计 §4.5）。
+const DESK_PROFILES = [
+  { id: 'assist', label: 'assist · 辅助' },
+  { id: 'worker', label: 'worker · 工作' },
+  { id: 'pilot', label: 'pilot · 驾驶' },
+]
+
+const CANDIDATE_STATUS_LABEL = {
+  allowed: '允许',
+  denied: '被拒（不在白名单）',
+  out_of_scope: '不在托管屏',
+}
 
 const SPEC = {}
 
@@ -139,15 +153,82 @@ function build(root, ctx) {
   SPEC.hostCuaStatus = el('div', { class: 'meta', text: '正在读状态…' })
   SPEC.hostCuaApps = el('div', { class: 'meta' })
   SPEC.hostCuaNote = el('div', { class: 'meta' })
+
+  // profile：只保存配置，不在这里停/开租约；档位真正生效要等后端接上。
+  SPEC.hostCuaProfile = el('select', { class: 'small', 'aria-label': 'Desk profile（实验性）' })
+  for (const p of DESK_PROFILES) {
+    SPEC.hostCuaProfile.append(el('option', { value: p.id, text: `${p.label}（实验性）` }))
+  }
+  SPEC.hostCuaProfile.addEventListener('change', () => { void saveHostCuaProfile() })
+  SPEC.hostCuaProfileNote = el('div', { class: 'meta', text: '档位只保存配置；当前租约不会热切换，档位生效前保持实验性。' })
+
+  // 托管屏：显示枚举结果；枚举失败时如实说，不编假屏幕。
+  SPEC.hostCuaDisplays = []
+  SPEC.hostCuaDisplaySelect = el('select', { class: 'small', 'aria-label': '托管屏幕' })
+  SPEC.hostCuaDisplaySelect.addEventListener('change', () => { void saveHostCuaDisplay() })
+  SPEC.hostCuaDisplayNote = el('div', { class: 'meta', text: '正在读显示器…' })
+
+  // 应用白名单：一行一个，保存时去重、忽略空行；数组整体替换。
+  SPEC.hostCuaAppsInput = el('textarea', {
+    class: 'small',
+    rows: '4',
+    'aria-label': '托管应用白名单（一行一个）',
+    placeholder: 'Code.exe\nWindowsTerminal.exe',
+  })
+  SPEC.hostCuaAppsInput.addEventListener('input', () => {
+    SPEC.hostCuaAppsDirty = true
+    SPEC.hostCuaAppsNote.textContent = '有改动还没保存。'
+  })
+  SPEC.hostCuaAppsSave = el('button', {
+    class: 'small', type: 'button', text: '保存白名单',
+    onclick: () => { void saveHostCuaApps() },
+  })
+  SPEC.hostCuaAppsNote = el('div', { class: 'meta' })
+
+  // 候选 / 当前托管：只读展示；接管与否由模型 desk_claim 决定。
+  SPEC.hostCuaCandidatesNote = el('div', { class: 'meta', text: '正在读候选…' })
+  SPEC.hostCuaCandidates = el('ul', { class: 'timeline' })
+  SPEC.hostCuaTargetsNote = el('div', { class: 'meta', text: '正在读当前托管…' })
+  SPEC.hostCuaTargets = el('ul', { class: 'timeline' })
+
   SPEC.hostCuaObserve = el('button', { class: 'small', type: 'button', text: '允许看窗口', onclick: () => setHostCua('observe') })
   SPEC.hostCuaManaged = el('button', { class: 'small', type: 'button', text: '开启托管', onclick: () => startHostCua() })
   SPEC.hostCuaStop = el('button', { class: 'small', type: 'button', text: '立即停止', onclick: () => setHostCua('off') })
   SPEC.hostCuaStop.hidden = true
+
   SPEC.hostCuaCard.body.append(
     SPEC.hostCuaStatus,
+    el('div', { class: 'field' },
+      el('span', { class: 'meta', text: 'Desk profile（实验性；档位生效前只保存配置）' }),
+      SPEC.hostCuaProfile,
+      SPEC.hostCuaProfileNote,
+    ),
+    el('div', { class: 'field' },
+      el('span', { class: 'meta', text: '托管屏幕' }),
+      SPEC.hostCuaDisplaySelect,
+      SPEC.hostCuaDisplayNote,
+    ),
+    el('div', { class: 'field' },
+      el('span', { class: 'meta', text: '应用白名单（一行一个；保存时去重、忽略空行）' }),
+      SPEC.hostCuaAppsInput,
+      el('div', { class: 'row' }, SPEC.hostCuaAppsSave),
+      SPEC.hostCuaAppsNote,
+    ),
     SPEC.hostCuaApps,
+    el('div', { class: 'field' },
+      el('span', { class: 'meta', text: '候选窗口（新出现在托管屏里的窗口）' }),
+      SPEC.hostCuaCandidatesNote,
+      SPEC.hostCuaCandidates,
+      hint('是否接管由她通过 desk_claim 决定；这里只显示状态。被拒（denied）的应用可以先加进白名单。', 'meta'),
+    ),
+    el('div', { class: 'field' },
+      el('span', { class: 'meta', text: '当前托管' }),
+      SPEC.hostCuaTargetsNote,
+      SPEC.hostCuaTargets,
+    ),
     el('div', { class: 'row' }, SPEC.hostCuaObserve, SPEC.hostCuaManaged, SPEC.hostCuaStop),
     SPEC.hostCuaNote,
+    hint('托管期间她可以直接用 desk_state / desk_look / desk_claim / desk_dismiss，不需要 load。', 'meta'),
     hint('终端输入等于 shell，浏览器输入等于网页操作；只有你在这里点开并确认后才生效。', 'meta'),
   )
 
@@ -512,9 +593,132 @@ async function loadHostCuaMeta() {
     SPEC.hostCuaObserve.disabled = true
     SPEC.hostCuaManaged.disabled = true
     SPEC.hostCuaStop.hidden = true
+    SPEC.hostCuaCandidatesNote.textContent = '托管接口不可达；候选暂时读不到。'
+    SPEC.hostCuaTargetsNote.textContent = '托管接口不可达；当前托管暂时读不到。'
     return
   }
   renderHostCua(r.data)
+}
+
+async function loadHostCuaConfig() {
+  const r = await fish('config')
+  if (!r.ok) return false
+  const hc = r.data?.config?.hostCua
+  if (!hc || typeof hc !== 'object' || Array.isArray(hc)) return false
+  SPEC.hostCuaConfigLoaded = true
+  SPEC.hostCuaConfigApps = Array.isArray(hc?.apps) ? hc.apps.slice() : []
+  SPEC.hostCuaConfigProfile = typeof hc?.profile === 'string' ? hc.profile.trim() : ''
+  SPEC.hostCuaConfigDisplay = hc?.display && typeof hc.display === 'object' && !Array.isArray(hc.display)
+    ? String(hc.display.id ?? '').trim()
+    : (typeof hc?.display === 'string' ? hc.display.trim() : '')
+  applyHostCuaAppsText(SPEC.hostCuaConfigApps)
+  if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
+  else { renderHostCuaProfile(null); renderHostCuaDisplay(null) }
+  return true
+}
+
+function applyHostCuaAppsText(apps) {
+  if (SPEC.hostCuaAppsDirty) return
+  if (document.activeElement === SPEC.hostCuaAppsInput) return
+  const text = (Array.isArray(apps) ? apps : [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+    .join('\n')
+  if (SPEC.hostCuaAppsInput.value !== text) SPEC.hostCuaAppsInput.value = text
+}
+
+/** 配置还没读到时，先用 status.apps 起个草稿；它只列当前可用的应用。 */
+function applyHostCuaAppsFromStatus(apps) {
+  if (SPEC.hostCuaConfigLoaded) return
+  const names = (Array.isArray(apps) ? apps : [])
+    .map((item) => String(item?.app ?? '').trim())
+    .filter(Boolean)
+  if (names.length) applyHostCuaAppsText(names)
+}
+
+async function loadHostCuaDisplays() {
+  if (SPEC.hostCuaDisplaysLoading) return
+  SPEC.hostCuaDisplaysLoading = true
+  SPEC.hostCuaDisplayNote.textContent = '正在读显示器…'
+  const r = await fish('host-cua/displays')
+  SPEC.hostCuaDisplaysLoading = false
+  if (!r.ok || r.data?.ok === false) {
+    SPEC.hostCuaDisplays = []
+    SPEC.hostCuaDisplaysError = true
+    SPEC.hostCuaDisplayNote.textContent = `读不到显示器${r.data?.error ? `（${r.data.error}）` : ''}；屏幕选择暂不可用。`
+    if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
+    else renderHostCuaDisplay(null)
+    return
+  }
+  SPEC.hostCuaDisplays = Array.isArray(r.data?.displays) ? r.data.displays : []
+  SPEC.hostCuaDisplaysError = SPEC.hostCuaDisplays.length === 0
+  SPEC.hostCuaDisplayNote.textContent = SPEC.hostCuaDisplays.length
+    ? ''
+    : '读不到显示器（枚举结果为空）；屏幕选择暂不可用。'
+  if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
+  else renderHostCuaDisplay(null)
+}
+
+function displayOptionText(display) {
+  const bits = [String(display?.name ?? '') || String(display?.id ?? '显示器')]
+  if (display?.primary === true) bits.push('主屏')
+  const bounds = display?.bounds && typeof display.bounds === 'object' ? display.bounds : null
+  if (bounds) {
+    const width = Number(bounds.width)
+    const height = Number(bounds.height)
+    if (Number.isFinite(width) && Number.isFinite(height)) bits.push(`${width}×${height}`)
+    const x = Number(bounds.x)
+    const y = Number(bounds.y)
+    if (Number.isFinite(x) && Number.isFinite(y)) bits.push(`@${x},${y}`)
+  }
+  return bits.join(' · ')
+}
+
+function renderHostCuaProfile(s) {
+  // 配置是落盘值，status 是当前进程启动时的快照；配置优先，避免刚保存就被旧状态弹回。
+  const raw = SPEC.hostCuaProfilePending
+    || String(SPEC.hostCuaConfigProfile ?? '').trim()
+    || String(s?.profile ?? '').trim()
+    || 'assist'
+  const extra = SPEC.hostCuaProfileExtra || (SPEC.hostCuaProfileExtra = new Set())
+  if (!DESK_PROFILES.some((p) => p.id === raw) && !extra.has(raw)) {
+    extra.add(raw)
+    SPEC.hostCuaProfile.append(el('option', { value: raw, text: `${raw}（未知档位）` }))
+  }
+  if (document.activeElement !== SPEC.hostCuaProfile) SPEC.hostCuaProfile.value = raw
+}
+
+function renderHostCuaDisplay(s) {
+  const raw = s?.display
+  const current = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' && raw ? { id: raw } : null)
+  // 同 profile：落盘配置优先于 status 的启动快照。
+  const currentId = SPEC.hostCuaDisplayPending
+    || String(SPEC.hostCuaConfigDisplay ?? '').trim()
+    || String(current?.id ?? '')
+  const list = Array.isArray(SPEC.hostCuaDisplays) ? SPEC.hostCuaDisplays : []
+  const signature = list
+    .map((d) => `${d?.id}\u0000${d?.name}\u0000${d?.primary ? 1 : 0}\u0000${JSON.stringify(d?.bounds ?? null)}`)
+    .join('|') + `#${currentId}`
+  if (signature !== SPEC.hostCuaDisplaySignature) {
+    SPEC.hostCuaDisplaySignature = signature
+    clear(SPEC.hostCuaDisplaySelect)
+    if (!currentId) SPEC.hostCuaDisplaySelect.append(el('option', { value: '', text: '选择托管屏…' }))
+    for (const display of list) {
+      SPEC.hostCuaDisplaySelect.append(el('option', { value: String(display?.id ?? ''), text: displayOptionText(display) }))
+    }
+    if (currentId && !list.some((display) => String(display?.id ?? '') === currentId)) {
+      const same = current && String(current?.id ?? '') === currentId
+      const name = same && current?.name ? String(current.name) : currentId
+      SPEC.hostCuaDisplaySelect.append(el('option', {
+        value: currentId,
+        text: `${name}（未在枚举里）`,
+      }))
+    }
+  }
+  if (currentId) SPEC.hostCuaDisplaySelect.value = currentId
+  SPEC.hostCuaDisplaySelect.disabled = !list.length && !currentId
 }
 
 function renderHostCua(s = {}) {
@@ -537,13 +741,184 @@ function renderHostCua(s = {}) {
     : `托管没开${s.lastError ? `（上次：${s.lastError}）` : ''}`
   const apps = Array.isArray(s.apps) ? s.apps : []
   SPEC.hostCuaApps.textContent = apps.length
-    ? '应用：' + apps.map((a) => `${a.app}（${a.detail}/${a.input}）`).join('、')
+    ? '应用：' + apps.map((a) => `${a.app}（detail ${a.detail}/input ${a.input}）`).join('、')
     : '没有可用的白名单应用。'
+  applyHostCuaAppsFromStatus(apps)
+  renderHostCuaProfile(s)
+  renderHostCuaDisplay(s)
+  // 视觉路由不可达时，status 里的同一份快照先顶上，不让候选区空着。
+  if (SPEC.hostCuaVisualAvailable !== true
+    && Array.isArray(s.candidates) && Array.isArray(s.targets)) {
+    renderHostCuaVisual({ candidates: s.candidates, targets: s.targets }, { fallback: true })
+  }
   SPEC.hostCuaObserve.hidden = mode === 'managed'
   SPEC.hostCuaObserve.disabled = mode === 'managed'
   SPEC.hostCuaManaged.hidden = on
   SPEC.hostCuaStop.hidden = !on
   SPEC.hostCuaNote.textContent = phase === 'error' && s.lastError ? `上次错误：${s.lastError}` : ''
+}
+
+function parseHostCuaApps(text) {
+  const out = []
+  const seen = new Set()
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const name = line.trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+  }
+  return out
+}
+
+async function saveHostCuaApps(prefix = '') {
+  const apps = parseHostCuaApps(SPEC.hostCuaAppsInput.value)
+  SPEC.hostCuaAppsSave.disabled = true
+  SPEC.hostCuaAppsNote.textContent = '正在保存白名单…'
+  const r = await postFish('config', { hostCua: { apps: apps } })
+  SPEC.hostCuaAppsSave.disabled = false
+  if (!r.ok || r.data?.ok === false) {
+    // 保存失败时不改 textarea，用户输入原样保留。
+    SPEC.hostCuaAppsNote.textContent = `${writeError(r)}；输入还留着，可以再试。`
+    return false
+  }
+  const saved = Array.isArray(r.data?.config?.hostCua?.apps) ? r.data.config.hostCua.apps : apps
+  SPEC.hostCuaConfigLoaded = true
+  SPEC.hostCuaConfigApps = saved.slice()
+  SPEC.hostCuaAppsDirty = false
+  SPEC.hostCuaAppsInput.value = saved.join('\n')
+  SPEC.hostCuaAppsNote.textContent = `${prefix || '白名单已保存'}：${saved.length ? saved.join('、') : '空（没有应用可托管）'}`
+  await loadHostCuaMeta()
+  return true
+}
+
+async function addCandidateToWhitelist(app) {
+  const name = String(app ?? '').trim()
+  if (!name) return
+  const apps = parseHostCuaApps(SPEC.hostCuaAppsInput.value)
+  if (!apps.includes(name)) apps.push(name)
+  SPEC.hostCuaAppsInput.value = apps.join('\n')
+  SPEC.hostCuaAppsDirty = true
+  await saveHostCuaApps(`已把 ${name} 加进白名单`)
+}
+
+async function saveHostCuaProfile() {
+  const profile = String(SPEC.hostCuaProfile.value ?? '').trim()
+  if (!profile) return
+  SPEC.hostCuaProfilePending = profile
+  SPEC.hostCuaProfileNote.textContent = '正在保存 profile…'
+  const r = await postFish('config', { hostCua: { profile: profile } })
+  if (!r.ok || r.data?.ok === false) {
+    SPEC.hostCuaProfilePending = ''
+    SPEC.hostCuaProfileNote.textContent = writeError(r)
+    if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
+    return
+  }
+  SPEC.hostCuaProfilePending = ''
+  SPEC.hostCuaConfigProfile = profile
+  SPEC.hostCuaProfileNote.textContent = `已保存 ${profile}；当前租约不会热切换，档位生效前仍是实验性。`
+  await loadHostCuaMeta()
+}
+
+async function saveHostCuaDisplay() {
+  const id = String(SPEC.hostCuaDisplaySelect.value ?? '').trim()
+  if (!id) return
+  SPEC.hostCuaDisplayPending = id
+  SPEC.hostCuaDisplayNote.textContent = '正在保存托管屏…'
+  const r = await postFish('config', { hostCua: { display: id } })
+  if (!r.ok || r.data?.ok === false) {
+    SPEC.hostCuaDisplayPending = ''
+    SPEC.hostCuaDisplayNote.textContent = writeError(r)
+    if (SPEC.hostCuaData) renderHostCua(SPEC.hostCuaData)
+    return
+  }
+  SPEC.hostCuaDisplayPending = ''
+  SPEC.hostCuaConfigDisplay = id
+  SPEC.hostCuaDisplayNote.textContent = `已保存托管屏：${id}；下次开启托管时按这块屏过滤窗口。`
+  await loadHostCuaMeta()
+}
+
+function candidateTitle(candidate, status) {
+  const title = String(candidate?.title ?? '')
+  if (title) return title
+  return status === 'denied' ? '[标题已隐藏]' : '（没有标题）'
+}
+
+function renderHostCuaVisual(data = {}, { fallback = false } = {}) {
+  SPEC.hostCuaVisual = data || {}
+  const managed = String(SPEC.hostCuaData?.mode ?? 'off') !== 'off'
+  const candidates = Array.isArray(data?.candidates) ? data.candidates : []
+  const targets = Array.isArray(data?.targets) ? data.targets : []
+  const source = fallback ? '（视觉快照不可达，先显示状态接口的数据）' : ''
+
+  clear(SPEC.hostCuaCandidates)
+  if (!candidates.length) {
+    SPEC.hostCuaCandidates.append(el('li', {
+      class: 'meta',
+      text: managed ? `没有新的候选窗口。${source}` : '托管没开，候选为空。',
+    }))
+  } else {
+    for (const candidate of candidates) {
+      const status = String(candidate?.status ?? '')
+      const label = CANDIDATE_STATUS_LABEL[status] || status || '未知状态'
+      const item = el('li', {},
+        el('div', { text: String(candidate?.app ?? '?') }),
+        el('div', { class: 'meta', text: `${candidateTitle(candidate, status)} · ${label}${status ? `（${status}）` : ''}` }),
+        candidate?.reason ? el('div', { class: 'meta', text: `原因：${String(candidate.reason)}` }) : null,
+      )
+      if (status === 'denied' && candidate?.app) {
+        item.append(el('button', {
+          class: 'small', type: 'button', text: '加入白名单',
+          onclick: () => { void addCandidateToWhitelist(String(candidate.app)) },
+        }))
+      }
+      SPEC.hostCuaCandidates.append(item)
+    }
+  }
+  SPEC.hostCuaCandidatesNote.textContent = candidates.length
+    ? `共 ${candidates.length} 个候选；接管由她通过 desk_claim 决定。${source}`
+    : (fallback ? `候选暂时读不到。${source}` : '')
+
+  clear(SPEC.hostCuaTargets)
+  if (!targets.length) {
+    SPEC.hostCuaTargets.append(el('li', { class: 'meta', text: `现在没有托管的窗口。${source}` }))
+  } else {
+    for (const target of targets) {
+      const mode = String(target?.mode ?? '')
+      const modeLabel = mode === 'input' ? 'input · 可输入' : mode === 'observe' ? 'observe · 只看' : (mode || '未知')
+      const claim = [
+        target?.taskId ? `task ${target.taskId}` : '',
+        target?.claimedBy ? `claim ${target.claimedBy}` : '',
+      ].filter(Boolean).join(' · ')
+      const item = el('li', {},
+        el('div', { text: String(target?.app ?? '?') }),
+        el('div', { class: 'meta', text: `${candidateTitle(target, '')} · ${modeLabel}${claim ? ` · ${claim}` : ''}` }),
+      )
+      SPEC.hostCuaTargets.append(item)
+    }
+  }
+  SPEC.hostCuaTargetsNote.textContent = targets.length
+    ? `共 ${targets.length} 个窗口在托管范围内。${source}`
+    : (fallback ? `当前托管暂时读不到。${source}` : '')
+}
+
+async function loadHostCuaVisual() {
+  const seq = (SPEC.hostCuaVisualSeq || 0) + 1
+  SPEC.hostCuaVisualSeq = seq
+  const r = await fish('host-cua/visual')
+  if (seq !== SPEC.hostCuaVisualSeq) return
+  if (!r.ok || r.data?.ok === false) {
+    SPEC.hostCuaVisualAvailable = false
+    // 状态接口本身也带 candidates/targets；视觉路由没上线时先用它，读不到才说读不到。
+    if (SPEC.hostCuaData && Array.isArray(SPEC.hostCuaData.candidates) && Array.isArray(SPEC.hostCuaData.targets)) {
+      renderHostCua(SPEC.hostCuaData)
+    } else {
+      SPEC.hostCuaCandidatesNote.textContent = '读不到候选；接口不可达或版本较旧。'
+      SPEC.hostCuaTargetsNote.textContent = '读不到当前托管；接口不可达或版本较旧。'
+    }
+    return
+  }
+  SPEC.hostCuaVisualAvailable = true
+  renderHostCuaVisual(r.data || {})
 }
 
 async function setHostCua(mode) {
@@ -555,6 +930,7 @@ async function setHostCua(mode) {
   }
   SPEC.hostCuaNote.textContent = ''
   await load()
+  void loadHostCuaVisual()
 }
 
 function startHostCua() {
@@ -627,6 +1003,16 @@ function stopPoll() {
   if (poll) { clearInterval(poll); poll = null }
 }
 
+// 候选 / 当前托管单独用 5 秒轮询：它属于视觉快照，不必每 3 秒拉一次。
+let visualPoll = null
+function startVisualPoll() {
+  if (visualPoll) return
+  visualPoll = setInterval(() => { if (!document.hidden) void loadHostCuaVisual() }, VISUAL_MS)
+}
+function stopVisualPoll() {
+  if (visualPoll) { clearInterval(visualPoll); visualPoll = null }
+}
+
 export const herPet = {
   id: 'her-pet',
   nav: 'her',
@@ -635,12 +1021,25 @@ export const herPet = {
   order: 40,
 
   enter(root, ctx) {
-    if (!SPEC.built) { build(root, ctx); SPEC.built = true }
+    if (!SPEC.built) {
+      build(root, ctx)
+      SPEC.built = true
+      if (typeof window !== 'undefined' && !SPEC.unloadHooked) {
+        SPEC.unloadHooked = true
+        // 页面卸载/切走时把两个轮询都收掉，避免离开后继续打接口。
+        window.addEventListener('pagehide', () => { stopPoll(); stopVisualPoll() })
+      }
+    }
     startPoll()
+    startVisualPoll()
     void load()
+    void loadHostCuaDisplays()
+    void loadHostCuaConfig()
+    void loadHostCuaVisual()
   },
 
   leave() {
     stopPoll()
+    stopVisualPoll()
   },
 }
