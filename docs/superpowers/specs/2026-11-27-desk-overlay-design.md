@@ -29,16 +29,21 @@
 
 | 状态 | 边框 | 标签 | 说明 |
 | --- | --- | --- | --- |
+| 托管屏边界 | 细黄线/四角括号 | 屏名 + `托管中` | 用户选中的屏幕；即使没有窗口也显示 |
 | 输入托管 | 黄色实线，3px，8px 外发光 | `Code.exe「server.mjs」· 任务 2` | 有 lease + claim + `input:allow` |
 | 只读观察 | 黄色虚线，3px | 同上 + `只看` | 最近 `desk_look`/`desk_watch`；N 秒后淡出 |
+| 候选（可接管） | 蓝色虚线，2px | `新窗口：notepad.exe「...」` | 在托管屏、白名单允许、未被 claim；等 LLM 决定 |
+| 候选（不在白名单） | 灰红虚线，2px | `新窗口：weixin.exe（不在白名单）` | 标题隐藏；只能由用户加入白名单 |
 | 阻塞/失败 | 红色实线 | `需要你：窗口最小化 / 无权限` | 最近动作失败或需要人工 |
-| 空闲 | 无 | 无 | 没有托管目标时覆盖窗隐藏 |
-| HUD | 主屏顶部居中 | `托管中 · home · 12:34` | 只在 managed 时显示 |
+| 空闲 | 无 | 无 | 没有托管目标时只保留屏幕边界/HUD |
+| HUD | 托管屏顶部居中 | `托管中 · home · 12:34` | 只在 managed 时显示 |
 
-- 颜色：`#FFC400`（黄）、`#FF4D4F`（红）；深色/浅色主题都保证对比度。
+- 颜色：`#FFC400`（黄）、`#3B9EFF`（候选蓝）、`#FF4D4F`（红/阻塞）、`#8C8C8C`（不在白名单）；深色/浅色主题都保证对比度。
 - 标签：圆角 pill，深色半透明底，白字；最长 60 字符，标题超长省略。
-- `structure`/`none` 的目标标题由后端返回 `[标题已隐藏]`，覆盖层不自行补全。
-- 观察虚线在 `observeFadeMs`（默认 8000ms）后淡出；输入/claim 边框一直显示，直到 claim 释放或托管停止。
+- `structure`/`none` 的目标标题由后端返回 `[标题已隐藏]`，覆盖层不自行补全；候选 denied 时只用 app 名。
+- 观察虚线在 `observeFadeMs`（8000ms）后淡出；输入/claim 边框一直显示，直到 claim 释放或托管停止。
+- 覆盖层只画**托管屏**：其他屏上的窗口不画边框；用户换屏后整组边框迁移。
+- 候选只提示，不自动变实线；LLM `desk_claim` 后才变黄实线，`desk_dismiss`/TTL 后消失。
 
 ## 4. 体系与数据流
 
@@ -89,6 +94,14 @@ workbench 8788 BFF
     "windowId": 123, "action": "click", "x": 640, "y": 480,
     "screenX": 640, "screenY": 480, "at": 179...
   },
+  "display": { "id": "\\\\.\\DISPLAY1", "name": "主屏", "primary": true, "bounds": {...} },
+  "candidates": [
+    { "windowId": 789, "pid": 790, "app": "notepad.exe", "title": "...",
+      "bounds": {...}, "display": "\\\\.\\DISPLAY1",
+      "status": "allowed|denied|out_of_scope", "reason": "...",
+      "detail": "structure", "input": "deny", "claimed": false,
+      "firstSeen": 179..., "lastSeen": 179... }
+  ],
   "leases": [{ "id": "lse_...", "mode": "managed", "remainingMs": 720000 }]
 }
 ```
@@ -115,13 +128,16 @@ workbench 8788 BFF
   "lease": { "remainingMs": 720000, "expiresAt": 179... },
   "targets": [ ... ],
   "lastAction": { ... },
+  "display": { "id": "\\\\.\\DISPLAY1", "name": "主屏", "primary": true, "bounds": {...} },
+  "candidates": [ ... ],
   "screen": { "on": true, "mode": "work", "lastFrameAt": 179..., "lastError": "" },
   "overlay": { "enabled": true, "cursor": true, "reducedMotion": false }
 }
 ```
 
-- `session`/`lease` 来自 DeskSession；`targets`/`lastAction` 来自 gui-kit visual；`screen` 来自 presence；`overlay` 来自配置。
-- `managed:false` 时 `targets:[]`，覆盖层隐藏。
+- `session`/`lease` 来自 DeskSession；`targets`/`lastAction`/`candidates`/`display` 来自 gui-kit visual；`screen` 来自 presence；`overlay` 来自配置。
+- `managed:false` 时 `targets:[]`、`candidates:[]`，覆盖层只隐藏（不画屏幕边界）。
+- 候选 TTL 60s；`desk_claim`/`desk_dismiss` 或移出托管屏后消失；denied 候选的标题为 `[标题已隐藏]`。
 
 ### 5.3 动作点
 
@@ -171,15 +187,18 @@ workbench 8788 BFF
 ### 6.2 几何/DPI
 
 - 后端 `bounds` 是物理像素；Electron `screen` 是 DIP。
+- 只为**托管屏**创建/启用覆盖窗（其他屏不画；换屏时重建）；托管屏由 `visual.display.id` 指定。
 - main 对每个目标：
   1. `const dip = screen.screenToDipRect(overlayWin, physicalRect)`；
-  2. 与本屏 `display.bounds` 求交；
+  2. 与托管屏 `display.bounds` 求交；
   3. 减去 `display.bounds.x/y` 得到本屏局部 DIP 坐标。
+- 托管屏边界：在 `display.bounds` 内缩 2px 画细黄线/四角括号；没有目标也画。
 - 渲染层 canvas：
   - CSS 尺寸 = 窗口 DIP 尺寸；
   - `canvas.width = Math.round(cssW * devicePixelRatio)`；
   - `ctx.setTransform(dpr, 0, 0, dpr, 0, 0)`，绘制用 DIP。
-- 跨屏窗口：每屏画交集；标签只画在交集最大的屏。
+- 跨屏窗口：只画与托管屏的交集；标签只画在托管屏。
+- 候选：只画在托管屏；allowed 蓝虚线，denied 灰红虚线；out_of_scope 不画。
 - 最小化/离屏：`minimized || !onScreen` → 隐藏该目标边框。
 - 物理→DIP 转换若 API 不可用，退化为按 `display.scaleFactor` 与 `display.bounds` 计算；在验收里记录 1.0/1.5/混合 DPI 的实际结果。
 
@@ -189,9 +208,11 @@ workbench 8788 BFF
 - 只接收 `overlay:state` IPC；每次状态变化重绘；有动作脉冲时才开 `requestAnimationFrame`，静止时不开。
 - 绘制顺序：
   1. 清空；
-  2. 每个目标：外发光 → 边框（实/虚/红）→ 标签；
-  3. `lastAction`：光环 + 小光标 + 动作标签（`点击`/`输入`/`按键`/`拖拽`），1.5s 淡出；
-  4. 主屏 HUD。
+  2. 托管屏边界（细黄线/四角）；
+  3. 候选：蓝虚线（allowed）/ 灰红虚线（denied）→ 标签；
+  4. 每个目标：外发光 → 边框（实/虚/红）→ 标签；
+  5. `lastAction`：光环 + 小光标 + 动作标签（`点击`/`输入`/`按键`/`拖拽`），1.5s 淡出；
+  6. 托管屏顶部 HUD。
 - `prefers-reduced-motion` 或配置 `reducedMotion`：关闭脉冲/呼吸，只保留静态边框与标签。
 - 光标不是系统箭头：黄色圆环 + 小菱形/短箭头 + `AI` 字样；避免与真实鼠标混淆。
 - 点击波纹：半径 6→22px，200ms 淡出；`type` 显示一个小键盘点/输入标签。
@@ -208,9 +229,11 @@ workbench 8788 BFF
 
 ### 6.5 生命周期
 
-- `OverlayController.start()`：managed 且 `overlay.enabled` 时启动；创建每屏窗口、启动 100ms 轮询。
+- `OverlayController.start()`：managed 且 `overlay.enabled` 时启动；为 `visual.display` 创建覆盖窗、启动 100ms 轮询。
 - `OverlayController.stop()`：停止轮询、销毁窗口。
 - 输入：`/pet/state.hostCua.mode` 变化（2s 轮询）→ start/stop；`/pet/config` 的 `overlay` 变化（可选）→ 更新开关。
+- 托管屏变化（用户在 workbench 换屏）→ 销毁旧屏覆盖窗、在新屏重建；期间隐藏边框，不阻塞托管。
+- 显示器拔插/分辨率变化 → 重新匹配 `visual.display`；找不到 → 隐藏覆盖层并在工作台提示 `DISPLAY_NOT_FOUND`。
 - 失败退避：visual 请求失败 1s→2s→4s→8s（封顶），成功恢复 100ms；失败时覆盖层隐藏，不阻塞托管。
 - 桌宠窗口隐藏到托盘不影响覆盖层；桌宠退出必须清理。
 - 同一时间只有一个 OverlayController；多会话不新增覆盖层/光标。
@@ -250,7 +273,7 @@ workbench 8788 BFF
 
 - 覆盖窗：`WS_EX_TRANSPARENT`/`setIgnoreMouseEvents`、`noactivate`、`focusable:false`、`showInactive`；**不拦截输入、不抢焦点**。
 - 不移动真实鼠标、不改系统光标、不截屏上传、不要求管理员、不进安全桌面。
-- 只显示 `targets`/`lastAction`；标题按 detail 隐藏；不显示元素值/正文。
+- 只显示 `targets`/`lastAction`/`candidates`/`display`；标题按 detail 隐藏；denied 候选只显示 app 名；不显示元素值/正文。
 - visual 接口本地只读、无 lease secret；BFF P1；覆盖层不是授权边界。
 - 用户随时可隐藏；隐藏不影响托管。
 - 审计只记“显示了哪个 target/动作”，不记正文。
@@ -270,35 +293,42 @@ workbench 8788 BFF
 
 **workbench**
 
-- `fish/routes.mjs`：`host-cua/visual` GET P1。
-- `test/routes.test.mjs`：路由白名单。
+- `fish/routes.mjs`：`host-cua/visual`、`host-cua/displays` GET P1（displays 也可并进 visual，但保留独立便于屏幕选择器）。
+- `assets/pages/pet.js`：实验卡增加屏幕选择/白名单/候选/当前托管。
+- `test/routes.test.mjs`、`test/pages.test.mjs`。
 
 **dsh-fish**
 
-- `lib/observe.js`：`/host-cua/visual` 路由。
-- `lib/host-cua.js`：合并 DeskSession + gui-kit visual + screen。
+- `lib/displays.js`：PowerShell `System.Windows.Forms.Screen` 枚举（DPI-aware，物理像素），缓存 5s。
+- `lib/observe.js`：`/host-cua/visual`、`/host-cua/displays` 路由。
+- `lib/host-cua.js`：合并 DeskSession + gui-kit visual + screen + candidates + display。
 - `lib/host-cua-tools.js`：动作后记录 `lastAction`（点/动作/目标）。
 - `lib/gui-kit-client.js`：`visual()`（控制 token）。
-- `test/host-cua-visual.test.mjs`、`test/gui-kit-client.test.mjs`。
+- `test/host-cua-visual.test.mjs`、`test/gui-kit-client.test.mjs`、`test/displays.test.mjs`。
 
 **gui-kit**
 
-- `lib/service.js`：`visual()`（recentTargets/claims/lastAction）。
+- `lib/service.js`：`visual()`（recentTargets/claims/candidates/lastAction）；候选检测循环。
 - `lib/server.js`：`GET /control/visual`（控制 token）。
+- `lib/displays.js` 或 lease 内 `display`：目标过滤/交集判断（若枚举放 dsh-fish，则这里只按 lease display bounds 过滤）。
+- `lib/capabilities.js`：`desk.displays` / `desk.claim` / `desk.dismiss`（或 dsh-fish Desk 层实现，gui-kit 只给 claim/recent）。
+- `lib/claims.js`：`claim` 支持 `observe`/`input` 两种模式，claim 持久到 release/lease end。
 - `lib/act.js`：返回动作点（元素 frame 中心 / 像素点）。
 - `lib/observe.js`：记录 recentTargets（30s TTL）。
-- `test/service.test.mjs`、`test/server.test.mjs`、`test/act.test.mjs`。
+- `test/service.test.mjs`、`test/server.test.mjs`、`test/act.test.mjs`、`test/claims.test.mjs`。
 
 ## 12. 分期与验收
 
 ### V1（P1）
 
-- gui-kit `/control/visual`；dsh-fish `/host-cua/visual`；BFF；桌宠覆盖窗（边框/标签/HUD/动作点）；托盘开关。
+- gui-kit `/control/visual`；dsh-fish `/host-cua/visual`；BFF；桌宠覆盖窗（托管屏边界/候选/边框/标签/HUD/动作点）；托盘开关。
 - 验收：
-  - managed 后对 Notepad/Code 执行 `desk_look`/`desk_act` → 对应窗口出现黄框；click 后动作点出现光环/波纹。
+  - managed 后在副屏托管：副屏四周出现细黄线；其他屏没有边框。
+  - 对 Notepad/Code 执行 `desk_look`/`desk_act` → 对应窗口出现黄框；click 后动作点出现光环/波纹。
+  - 把新应用移入副屏 → 候选蓝虚线/灰红虚线；LLM `desk_claim` 后变黄实线；`desk_dismiss`/TTL 后消失。
   - 点击/拖动边框区域**穿透到目标应用**；不抢焦点。
   - 窗口移动/缩放/最小化：边框跟随/隐藏。
-  - 多屏 + 1.5 DPI：位置正确；主屏 HUD 只在主屏。
+  - 多屏 + 1.5 DPI：位置正确；HUD 只在托管屏。
   - `off` 后覆盖层立即消失；桌宠退出无孤儿窗口。
   - visual 断掉：覆盖层隐藏，托管仍可用。
   - 独占全屏：记录“不可见”，不崩。
@@ -309,7 +339,7 @@ workbench 8788 BFF
 
 ### V3
 
-- 多任务分色/任务标签；窗口托管边框常驻；屏幕流/托管统一 HUD；多 agent 单身体。
+- 多任务分色/任务标签；窗口托管边框常驻；屏幕流/托管统一 HUD；多 agent 单身体；候选常驻/催办。
 
 ## 13. 风险与未决
 
