@@ -56,6 +56,9 @@ import { LOG_KEEP, LOG_MAX_BYTES, buildBundle, clearLog, logLine, logsDir, redac
 import { checkUpdate, REPO_URL, normalizeVersion } from './update.js'
 // 桌宠氛围策略的纯数据层：默认由壳上报，覆盖存在 config.pet.ambient。
 import { applyAmbientOp, effectiveAmbientModes, normalizeAmbientConfig } from './pet-ambient.js'
+// Desk 底座：显示器枚举（工作台屏幕选择、DeskState/target resolution 的地基）。
+// 纯读，不依赖托管模式是否开着。
+import { listDisplays } from './displays.js'
 
 /**
  * 引导文案：别人第一次装，本机没有现成 cookie。
@@ -892,6 +895,24 @@ export function registerObserve(ctx, deps = {}) {
       const svc = deps.hostCua
       if (!svc?.status) return send(res, 200, { ok: false, note: '宿主托管没在跑。' })
       return send(res, 200, svc.status())
+    }],
+    // 显示器枚举：托管模式 off/observe/managed 都能读——屏幕清单不是租约能力。
+    // 拿不到就如实回 ok:false，不编一份假列表。
+    ['/host-cua/displays', async (req, res) => {
+      if (req.method !== 'GET') return send(res, 405, { error: 'method not allowed' })
+      try {
+        const svc = deps.displays
+        const displays = svc && typeof svc.list === 'function'
+          ? await svc.list()
+          : await listDisplays()
+        return send(res, 200, { ok: true, displays: Array.isArray(displays) ? displays : [] })
+      } catch (err) {
+        return send(res, 200, {
+          ok: false,
+          code: 'DISPLAY_ENUM_FAILED',
+          error: String(err?.message ?? err).slice(0, 200),
+        })
+      }
     }],
     ['/host-cua/mode', async (req, res) => {
       if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' })
