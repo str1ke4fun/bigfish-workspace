@@ -113,7 +113,7 @@ function build(root, ctx) {
 
   // ---- 1c. 宿主托管（实验性） ----
   SPEC.hostCuaEntry = card('实验性 · 宿主托管（gui-kit）', {
-    note: '实验性入口：后端由 dsh-fish 的 hostCua.backend 决定（gui-kit / embedded）。gui-kit 后端用于验收，开启后她可以在白名单窗口后台点击/输入；15 分钟自动结束，随时可停。',
+    note: '实验性入口：后端由 dsh-fish 的 hostCua.backend 决定（gui-kit / embedded）。这是按窗口的宿主托管，不是「陪你看屏幕」的连续画面；连续画面在下面的「屏幕陪伴」卡。开启后她可以在白名单窗口后台点击/输入；15 分钟自动结束，随时可停。',
   })
   SPEC.hostCuaEntryStatus = el('div', { class: 'meta', text: '正在读状态…' })
   SPEC.hostCuaEntryStart = el('button', {
@@ -123,10 +123,14 @@ function build(root, ctx) {
     class: 'small', type: 'button', text: '去托管卡',
     onclick: () => SPEC.hostCuaCard.root.scrollIntoView({ behavior: 'smooth', block: 'center' }),
   })
+  SPEC.hostCuaEntryPresence = el('button', {
+    class: 'small', type: 'button', text: '去屏幕陪伴',
+    onclick: () => SPEC.presenceCard.root.scrollIntoView({ behavior: 'smooth', block: 'center' }),
+  })
   SPEC.hostCuaEntry.body.append(
     SPEC.hostCuaEntryStatus,
-    el('div', { class: 'row' }, SPEC.hostCuaEntryStart, SPEC.hostCuaEntryOpen),
-    hint('终端输入等于 shell，浏览器输入等于网页操作；只有你确认后才生效。', 'meta'),
+    el('div', { class: 'row' }, SPEC.hostCuaEntryStart, SPEC.hostCuaEntryOpen, SPEC.hostCuaEntryPresence),
+    hint('终端输入等于 shell，浏览器输入等于网页操作；只有你确认后才生效。host 托管只按窗口看/动，不提供连续屏幕流。', 'meta'),
   )
 
   SPEC.hostCuaCard = card('托管模式（实验性）', {
