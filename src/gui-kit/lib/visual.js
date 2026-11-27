@@ -104,7 +104,8 @@ function normalizeTtl(ttl) {
  *   observe(entry: object): object | null,
  *   action(entry: object): object | null,
  *   candidate(entry: object): object | null,
- *   dismiss(windowId: number|string): number,
+ *   dismiss(windowId: number|string, options?: { leaseId?: string }): number,
+ *   forgetTarget(options: { leaseId: string, target: object, mode?: string }): number,
  *   forgetLease(leaseId: string): number,
  *   snapshot(options?: { display?: string, claimedKeys?: Set<string> }): object,
  *   sweep(options?: { claimedKeys?: Set<string> }): void,
@@ -167,15 +168,18 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     const key = keyOf(target)
     const observedAt = timestampOf(at)
     const prior = targets.get(key)
-    // A claim-backed input border is stronger than a passive observe: another
-    // lease observing the same window does not downgrade it. An explicit
-    // `blocked` mode (or a different lease's action) still replaces it.
-    const inputOwned = prior && prior.mode === 'input' && mode === 'observe'
-    const nextMode = inputOwned ? 'input' : mode
+    // A claim-backed input border is stronger than a passive observe or a
+    // foreign lease's blocked failure: neither may downgrade it. An explicit
+    // `blocked` write from the owning lease still replaces it so its own
+    // failure is visible.
+    const foreignInput = prior && prior.mode === 'input' && prior.leaseId !== leaseId
+    const keepInput = prior && prior.mode === 'input'
+      && (mode === 'observe' || (mode === 'blocked' && foreignInput))
+    const nextMode = keepInput ? 'input' : mode
     const entry = {
       key,
       target: { ...target },
-      leaseId: inputOwned ? prior.leaseId : leaseId,
+      leaseId: keepInput ? prior.leaseId : leaseId,
       app: String(app ?? prior?.app ?? ''),
       title: String(title ?? prior?.title ?? ''),
       bounds: bounds === undefined ? (prior?.bounds ?? null) : cloneBounds(bounds),
@@ -286,15 +290,41 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     return entry
   }
 
-  function dismiss(windowId) {
+  /**
+   * Remove candidates by window id. With `{ leaseId }`, only candidates
+   * recorded by that lease are removed, so one lease cannot dismiss another
+   * lease's candidates. Without it the removal is global (store-level admin).
+   */
+  function dismiss(windowId, options = {}) {
     if (windowId === undefined || windowId === null || String(windowId) === '') return 0
+    const leaseId = options && typeof options === 'object' ? options.leaseId : undefined
     let removed = 0
     for (const [key, entry] of candidates) {
       if (String(entry.windowId) !== String(windowId)) continue
+      if (leaseId !== undefined && String(entry.leaseId) !== String(leaseId)) continue
       candidates.delete(key)
       removed += 1
     }
     return removed
+  }
+
+  /**
+   * Drop one target entry if it is owned by `leaseId` (and, optionally, still
+   * in `mode`). Used when an advisory observe claim is released.
+   */
+  function forgetTarget({ leaseId, target, mode } = {}) {
+    if (!leaseId || !target) return 0
+    let key
+    try {
+      key = keyOf(target)
+    } catch {
+      return 0
+    }
+    const entry = targets.get(key)
+    if (!entry || entry.leaseId !== leaseId) return 0
+    if (mode !== undefined && entry.mode !== mode) return 0
+    targets.delete(key)
+    return 1
   }
 
   function forgetLease(leaseId) {
@@ -424,6 +454,7 @@ export function createVisualStore({ now = Date.now, ttl } = {}) {
     action,
     candidate,
     dismiss,
+    forgetTarget,
     forgetLease,
     snapshot,
     sweep,

@@ -92,6 +92,8 @@ const MUTATION_NAMES = new Set([
   'workspace.close',
   'workspace.browser',
   'record.start',
+  // Candidate dismissal mutates the desk/candidate set; observe is read-only.
+  'targets.dismiss',
 ])
 
 /**
@@ -335,6 +337,12 @@ export function createCapabilities({
       throw error
     }
 
+    // The window list is async. The lease can be revoked/expire while this call
+    // is suspended, and its end hook (releaseAll) runs before we resume. Check
+    // again before inserting the persistent claim so a dead lease cannot
+    // orphan one and block every other lease until restart.
+    assertLeaseLive(lease, leases, now)
+
     if (mode === 'input' && resolveInput(lease, window.app) !== 'allow') {
       throw new GuiError('INPUT_DENIED', 'lease does not allow input for this app')
     }
@@ -369,11 +377,24 @@ export function createCapabilities({
     if (!claims || typeof claims.release !== 'function') {
       throw new GuiError('INTERNAL', 'claims store is not available')
     }
-    return claims.release({ leaseId: lease?.id, target: args.target })
+    const result = claims.release({ leaseId: lease?.id, target: args.target })
+    // Drop an advisory observe border immediately instead of waiting out its
+    // 30s TTL. Input borders are claim-governed and swept by service.visual().
+    try {
+      visual?.forgetTarget?.({ leaseId: lease?.id, target: args.target, mode: 'observe' })
+    } catch {
+      // Visual state is advisory, never an authority.
+    }
+    return result
   })
 
-  /** Dismiss a candidate window; this is a visual decision, not a claim. */
-  map.set('targets.dismiss', async (args = {}) => {
+  /**
+   * Dismiss a candidate window; this is a visual decision, not a claim.
+   * Dismissal is scoped to the calling lease: a candidate recorded by another
+   * lease is reported as CANDIDATE_NOT_FOUND. Observe leases cannot call this
+   * (it is a mutation name).
+   */
+  map.set('targets.dismiss', async (args = {}, lease) => {
     let windowId = aliasArg(args, 'windowId', 'window_id')
     if (windowId === undefined && args.target?.kind === 'window') {
       windowId = args.target.windowId
@@ -381,9 +402,16 @@ export function createCapabilities({
     if (windowId === undefined || windowId === null || String(windowId) === '') {
       throw new GuiError('BAD_ARGS', 'targets.dismiss requires a windowId or window target')
     }
-    const dismissed = visual && typeof visual.dismiss === 'function'
-      ? visual.dismiss(windowId)
-      : 0
+    if (!visual || typeof visual.dismiss !== 'function') {
+      throw new GuiError('INTERNAL', 'visual store is not available')
+    }
+    const dismissed = visual.dismiss(windowId, { leaseId: lease?.id })
+    if (dismissed === 0) {
+      throw new GuiError(
+        'CANDIDATE_NOT_FOUND',
+        'candidate not found or recorded by another lease',
+      )
+    }
     return { ok: true, dismissed }
   })
 

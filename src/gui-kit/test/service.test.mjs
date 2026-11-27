@@ -122,6 +122,8 @@ function fakeDriver({
   startGate = null,
   launchResult = null,
   frameResult = null,
+  listGate = null,
+  onList = null,
 } = {}) {
   let connected = false
   let launched = false
@@ -142,6 +144,8 @@ function fakeDriver({
       }
       switch (tool) {
         case 'list_windows':
+          if (onList) onList()
+          if (listGate) await listGate
           return {
             structuredContent: {
               windows: launched ? [WINDOW, LAUNCHED_WINDOW] : [WINDOW],
@@ -528,9 +532,10 @@ test('targets.claim reports TARGET_GONE for a vanished window', async (t) => {
   )
 })
 
-test('targets.dismiss removes a candidate without creating a claim', async () => {
+test('targets.dismiss is lease-scoped and reports missing candidates', async () => {
   const visual = createVisualStore({ now: () => 1_000 })
   visual.candidate({
+    leaseId: 'lse_desk',
     target: { kind: 'window', pid: 7, windowId: 99 },
     app: 'notepad.exe',
     title: 'notes.txt',
@@ -544,21 +549,189 @@ test('targets.dismiss removes a candidate without creating a claim', async () =>
     now: () => 1_000,
   })
   const lease = { id: 'lse_desk', mode: 'managed', apps: { allow: ['Code'] } }
+  const foreign = { id: 'lse_other', mode: 'managed', apps: { allow: ['Code'] } }
+
+  // Another lease cannot dismiss this candidate.
+  await assert.rejects(
+    () => caps.get('targets.dismiss')({ windowId: 99 }, foreign),
+    (err) => err instanceof GuiError && err.code === 'CANDIDATE_NOT_FOUND',
+  )
+  assert.equal(visual.snapshot().candidates.length, 1)
 
   const out = await caps.get('targets.dismiss')({ windowId: 99 }, lease)
   assert.deepEqual(out, { ok: true, dismissed: 1 })
   assert.equal(visual.snapshot().candidates.length, 0)
   assert.deepEqual(claims.list(), [])
 
-  // Idempotent: dismissing again reports zero removed.
-  assert.deepEqual(
-    await caps.get('targets.dismiss')({ window_id: 99 }, lease),
-    { ok: true, dismissed: 0 },
+  // Unknown/foreign candidates are CANDIDATE_NOT_FOUND (design §10).
+  await assert.rejects(
+    () => caps.get('targets.dismiss')({ window_id: 99 }, lease),
+    (err) => err instanceof GuiError && err.code === 'CANDIDATE_NOT_FOUND',
   )
   await assert.rejects(
     () => caps.get('targets.dismiss')({}, lease),
     (err) => err instanceof GuiError && err.code === 'BAD_ARGS',
   )
+})
+
+test('an observe lease cannot dismiss candidates', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease({ mode: 'observe', apps: { allow: ['Code'] } })
+  await assert.rejects(
+    () => svc.call('targets.dismiss', { windowId: 99 }, secret),
+    (err) => err instanceof GuiError && err.code === 'MODE_DENIED',
+  )
+})
+
+test('a throwing visual store cannot fail a persistent claim', async () => {
+  const claims = createClaims({ now: () => 1_000 })
+  const caps = createCapabilities({
+    driver: fakeDriver(),
+    claims,
+    visual: {
+      observe() {
+        throw new Error('visual disk full')
+      },
+    },
+    now: () => 1_000,
+  })
+  const lease = {
+    id: 'lse_desk',
+    mode: 'managed',
+    apps: { allow: ['Code'] },
+    input: { Code: 'allow' },
+  }
+
+  const out = await caps.get('targets.claim')({ target: TARGET, mode: 'input' }, lease)
+  assert.equal(out.ok, true)
+  assert.equal(claims.owner('w:42:w1'), 'lse_desk')
+})
+
+test('a foreign blocked write cannot downgrade a persistent input border', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const owner = await svc.mintLease(MANAGED)
+  const other = await svc.mintLease(MANAGED)
+  await svc.call('targets.claim', { target: TARGET, mode: 'input' }, owner.secret)
+
+  // The other lease's action fails TARGET_BUSY and records a blocked border.
+  await assert.rejects(
+    () => svc.call('act.click', { target: TARGET, ref: '1' }, other.secret),
+    (err) => err instanceof GuiError && err.code === 'TARGET_BUSY',
+  )
+
+  const target = svc.visual().targets.find((entry) => entry.windowId === 'w1')
+  assert.equal(target.mode, 'input')
+  assert.equal(target.claimedBy, owner.lease.id)
+})
+
+test('an observe claim cannot keep a stale input border alive', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  // Create an input visual entry via a persistent claim, then release the
+  // claim while an observe claim keeps the same key listed.
+  await svc.call('targets.claim', { target: TARGET, mode: 'input' }, secret)
+  await svc.call('targets.release', { target: TARGET }, secret)
+  await svc.call('targets.claim', { target: TARGET, mode: 'observe' }, secret)
+
+  assert.equal(svc.status().claims, 1)
+  // service.visual() must build claimedKeys from input claims only.
+  assert.equal(svc.visual().targets.length, 0)
+})
+
+test('observe claim release drops its border before the TTL', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease(MANAGED)
+  await svc.call('targets.claim', { target: TARGET, mode: 'observe' }, secret)
+  const observed = svc.visual().targets.find((entry) => entry.windowId === 'w1')
+  assert.equal(observed.mode, 'observe')
+
+  await svc.call('targets.release', { target: TARGET }, secret)
+  assert.equal(svc.status().claims, 0)
+  assert.equal(svc.visual().targets.length, 0)
+})
+
+test('lease expiry releases a persistent claim', async (t) => {
+  const root = tempRoot(t)
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver(),
+  })
+  t.after(() => svc.dispose())
+
+  const { secret } = await svc.mintLease({ ...MANAGED, ttlMs: 15 })
+  await svc.call('targets.claim', { target: TARGET, mode: 'input' }, secret)
+  assert.equal(svc.status().claims, 1)
+
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  // Listing leases sweeps expiry and runs the end hook.
+  assert.equal(svc.visual().leases.length, 0)
+  assert.equal(svc.status().claims, 0)
+})
+
+test('a lease revoked while targets.claim resolves cannot orphan a claim', async (t) => {
+  const root = tempRoot(t)
+  let releaseList
+  let listStarted
+  const started = new Promise((resolve) => { listStarted = resolve })
+  const gate = new Promise((resolve) => { releaseList = resolve })
+  const svc = createService({
+    root,
+    config: { port: 0 },
+    driverFactory: () => fakeDriver({ listGate: gate, onList: listStarted }),
+  })
+  t.after(() => svc.dispose())
+
+  const victim = await svc.mintLease(MANAGED)
+  const survivor = await svc.mintLease(MANAGED)
+
+  const pending = svc.call('targets.claim', { target: TARGET, mode: 'input' }, victim.secret)
+  await started
+  svc.revokeLease(victim.lease.id)
+  releaseList()
+
+  await assert.rejects(
+    () => pending,
+    (err) => err instanceof GuiError
+      && (err.code === 'LEASE_REQUIRED' || err.code === 'LEASE_EXPIRED'),
+  )
+  assert.equal(svc.status().claims, 0)
+
+  // The target is not permanently blocked for the live lease.
+  const claimed = await svc.call(
+    'targets.claim',
+    { target: TARGET, mode: 'input' },
+    survivor.secret,
+  )
+  assert.equal(claimed.claim.leaseId, survivor.lease.id)
 })
 
 test('setDriver validates the executable path and stores it', async (t) => {

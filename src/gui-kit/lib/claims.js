@@ -245,6 +245,10 @@ export function createClaims({ now = Date.now, audit } = {}) {
       existing.persistent = false
       // An in-flight action keeps the record serialized until its token
       // releases; otherwise the persistent claim is gone immediately.
+      //
+      // Caveat: while count > 0 and persistent is already false, an exclusive
+      // foreign lease may preempt the record. The preempted action's token then
+      // no-ops (lease/epoch mismatch) and cannot free the new owner's claim.
       if (existing.count <= 0) {
         claims.delete(key)
         emit({ kind: 'claim', key, leaseId: id, action: 'release', mode: 'input' })
