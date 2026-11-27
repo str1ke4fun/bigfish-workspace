@@ -7,6 +7,7 @@
   - `docs/superpowers/specs/2026-11-26-gui-kit-design.md`
   - `docs/research/2026-11-26-gui-kit-handoff.md`
   - `docs/research/2026-11-27-desk-wakeup-evaluation.md`（DSH 定时唤醒能力）
+  - `docs/research/2026-11-27-desk-scenario-profiles.md`（Assist / Worker / Pilot 拆分）
   - 现场问题：`look_window` 不给 windowId、`host_look` 要 id、需要 `load group host`；用户无法感知“哪块窗口被托管 / 哪个 dsh 会话在处理 / 桌宠是否在托管”。
 
 ## 1. 问题
@@ -38,6 +39,21 @@
 - 不改变租约的安全上限、claim、后台默认、capture 边界。
 - 不替换低层 `host_*`（保留内部兼容，只是不再默认暴露给模型）。
 - 不做多 driver、副屏整屏、前台游戏模式（沿用既有边界）。
+
+### 2.1 场景拆分：Assist / Worker / Pilot
+
+不是所有场景都适合“LLM 主动查”。按**谁拥有时钟**拆三档：
+
+| Profile | 时钟 | 观察 | 决策 | 典型 |
+| --- | --- | --- | --- | --- |
+| **Assist** | 人/对话 | LLM 主动 `desk_state`/`desk_look` | LLM | 改文档、看 SaaS、点一下 |
+| **Worker** | 任务/调度 | Worker 观察；叫醒后 LLM 主动查 | LLM（事件/60s 看门狗） | 多个长任务、巡检 |
+| **Pilot** | 环境（游戏） | **循环推帧**，不是 LLM 查 | 本地快策略 + LLM 慢决策 | 自走棋、长决策 RTS |
+
+- **Pull vs Push**：Assist/Worker 是 pull（LLM 主动查）；Pilot 是 push（循环拥有时钟，把帧/局面推给决策函数）。
+- Pilot 的实时部分必须本地策略；DSH schedule 固定间隔最小 60s，不能当帧循环。LLM 只做慢决策/战略。
+- 三档共用 gui-kit 的 observe/act/claim/audit，不共用“谁触发模型”。
+- 详见 `docs/research/2026-11-27-desk-scenario-profiles.md`。
 
 ## 3. 核心概念
 
@@ -115,6 +131,7 @@
 - **内容粒度**：`structure`/`none` 的应用标题显示 `[标题已隐藏]`；`detail` 越窄，状态里的标题/内容越少。
 - 文本投影上限约 800 字符；窗口最多 8 个；不塞截图。
 - **为什么不用注入**：用户明确更希望她主动查看；每回合注入会占上下文、让“看什么”变成隐式；长任务的唤醒交给 DSH schedule（见 P2 和 `2026-11-27-desk-wakeup-evaluation.md`），不是靠每轮塞状态。
+- **Pilot 不适用**：游戏/实时场景时钟在环境手里，LLM 不能每帧主动查；Pilot 用 `desk_pilot` 推帧 + 本地快策略，见 §2.1 和 P3。
 
 ### 5.2 工具面
 
@@ -408,9 +425,13 @@ DeskWorker（dsh-fish 进程内，不常驻 LLM）
 - `desk_task` + `desk_worker`；长期授权档；多任务队列/claim/轮转；任务证据与回放；工作台任务面板。
 - 验收：两个任务、两个窗口；同一窗口不并发；暂停/停止；TTL/预算/失败升级。
 
-### P3
+### P3（Pilot）
 
-- 桌宠单身体/光标；窗口托管边框；屏幕流统一；独占前台场景。
+- `desk_pilot`：绑定窗口、start/stop/status、cadence、maxTicks、停止条件；快循环（本地策略）+ 慢循环（LLM 决策点）。
+- 本地策略：JS 脚本/状态机/小模型；由插件循环执行，不每帧问 LLM。
+- 慢循环：关键帧/局面推给 LLM，返回局部目标；一次性 schedule 只能秒级/决策点，不做帧循环。
+- 前台/独占输入；不与人共用；反作弊/ToS 由用户判断；覆盖层在独占全屏可能不可见，保留桌宠状态。
+- 桌宠单身体/光标；屏幕流统一；不做“真·实时 LLM”。
 
 ## 11. 未决问题
 
@@ -427,3 +448,6 @@ DeskWorker（dsh-fish 进程内，不常驻 LLM）
 11. P2 唤醒的实际最小延迟/定时器粒度；一次性 `after_seconds:1` 是否稳定在 1–2s。
 12. 同会话高频一次性 schedule 的 durable 写/行数成本；事件合并/去抖参数、`maxWakesPerHour`。
 13. 唤醒 prompt 的 framing（`[desk tick]`）如何避免被当成用户消息污染对话；是否需要独立的 desk 会话。
+14. Pilot 本地策略的形态/注册/热更新；快循环 cadence 与驱动截图延迟。
+15. Pilot 慢循环的关键帧选择（变化检测/固定间隔/局面分数）与模型调用预算。
+16. Pilot 与 Worker 的边界：长决策 RTS 是否可直接用 60s Worker，而不是 Pilot。
