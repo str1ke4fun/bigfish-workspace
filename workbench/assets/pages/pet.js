@@ -111,8 +111,25 @@ function build(root, ctx) {
     hint('终端里可能有凭据：工作模式首次开启前请确认当前窗口没有敏感内容。', 'meta'),
   )
 
-  // ---- 1c. 宿主托管 ----
-  SPEC.hostCuaCard = card('托管模式', {
+  // ---- 1c. 宿主托管（实验性） ----
+  SPEC.hostCuaEntry = card('实验性 · 宿主托管（gui-kit）', {
+    note: '实验性入口：后端由 dsh-fish 的 hostCua.backend 决定（gui-kit / embedded）。gui-kit 后端用于验收，开启后她可以在白名单窗口后台点击/输入；15 分钟自动结束，随时可停。',
+  })
+  SPEC.hostCuaEntryStatus = el('div', { class: 'meta', text: '正在读状态…' })
+  SPEC.hostCuaEntryStart = el('button', {
+    class: 'small', type: 'button', text: '开启托管（实验）', onclick: () => startHostCua(),
+  })
+  SPEC.hostCuaEntryOpen = el('button', {
+    class: 'small', type: 'button', text: '去托管卡',
+    onclick: () => SPEC.hostCuaCard.root.scrollIntoView({ behavior: 'smooth', block: 'center' }),
+  })
+  SPEC.hostCuaEntry.body.append(
+    SPEC.hostCuaEntryStatus,
+    el('div', { class: 'row' }, SPEC.hostCuaEntryStart, SPEC.hostCuaEntryOpen),
+    hint('终端输入等于 shell，浏览器输入等于网页操作；只有你确认后才生效。', 'meta'),
+  )
+
+  SPEC.hostCuaCard = card('托管模式（实验性）', {
     note: '15 分钟后自动结束；关掉立即停止。只允许白名单应用，只做后台操作，不抢前台；每个应用能看多少/能不能输入由内容粒度和输入许可决定。',
   })
   SPEC.hostCuaStatus = el('div', { class: 'meta', text: '正在读状态…' })
@@ -251,7 +268,7 @@ function build(root, ctx) {
     hint('换了会话，前面的评论和对话仍在原会话里，不会被删。'),
   )
 
-  root.append(SPEC.statusCard.root, SPEC.presenceCard.root, SPEC.hostCuaCard.root, SPEC.actionsCard.root, SPEC.looksCard.root, SPEC.companionCard.root, SPEC.note)
+  root.append(SPEC.statusCard.root, SPEC.presenceCard.root, SPEC.hostCuaEntry.root, SPEC.hostCuaCard.root, SPEC.actionsCard.root, SPEC.looksCard.root, SPEC.companionCard.root, SPEC.note)
 }
 
 function timeText(ms) {
@@ -485,6 +502,8 @@ async function loadHostCuaMeta() {
   const r = await fish('host-cua/status')
   if (!r.ok || r.data?.ok === false) {
     SPEC.hostCuaStatus.textContent = '托管接口不可达；可能还没部署或版本较旧。'
+    SPEC.hostCuaEntryStatus.textContent = '托管接口不可达；实验入口暂不可用。'
+    SPEC.hostCuaEntryStart.disabled = true
     SPEC.hostCuaApps.textContent = ''
     SPEC.hostCuaObserve.disabled = true
     SPEC.hostCuaManaged.disabled = true
@@ -502,7 +521,13 @@ function renderHostCua(s = {}) {
   const remain = Number(s.remainingMs) > 0 ? Math.ceil(Number(s.remainingMs) / 60_000) : 0
   const driver = s.driver?.connected ? `驱动 ${s.driver.version || ''}` : '驱动没连'
   const actions = Number(s.actions?.count) || 0
+  const backend = String(s.backend ?? 'embedded')
   const modeLabel = mode === 'managed' ? '托管' : mode === 'observe' ? '看窗口' : '关'
+  SPEC.hostCuaEntryStatus.textContent = on
+    ? `后端 ${backend} · 正在${modeLabel} · 还剩 ${remain} 分钟 · ${driver} · 已操作 ${actions} 次`
+    : `后端 ${backend} · 未开启${s.lastError ? `（上次：${s.lastError}）` : ''}`
+  SPEC.hostCuaEntryStart.hidden = on
+  SPEC.hostCuaEntryStart.disabled = on
   SPEC.hostCuaStatus.textContent = on
     ? `正在${modeLabel} · 还剩 ${remain} 分钟 · ${driver} · 已操作 ${actions} 次`
     : `托管没开${s.lastError ? `（上次：${s.lastError}）` : ''}`

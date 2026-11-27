@@ -233,3 +233,12 @@ test('桌宠页有托管模式卡，开关走 host-cua/mode 并点名终端/浏�
   assert.match(s, /shell|网页/)
   assert.match(s, /actionCount|已操作/)
 })
+
+test('桌宠页有实验性托管入口，显示后端并可直达托管卡', () => {
+  const s = src('pet.js')
+  assert.match(s, /实验性/)
+  assert.match(s, /hostCuaEntry/)
+  assert.match(s, /backend/)
+  assert.match(s, /去托管卡/)
+  assert.match(s, /开启托管（实验）/)
+})
