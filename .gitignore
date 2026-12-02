@@ -47,11 +47,15 @@
 **/.dsh-wx/
 **/.config/
 
+# Claude Code local worktrees (registered via git worktree, never part of the repo).
+/.claude/worktrees/
+
 # Local candidate checkouts for the desktop pet (third-party repos, never published).
 /desktop-pet-candidates/
 
 # Dependencies, generated files and disk/archive images.
 node_modules/
+desktop-pet/package-lock.json
 __pycache__/
 *.py[cod]
 *.log
